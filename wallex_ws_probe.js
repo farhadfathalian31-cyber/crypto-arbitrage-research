@@ -1,4 +1,4 @@
-const { io } = require("socket.io-client");
+const io = require("socket.io-client");
 const fs = require("fs");
 
 const SYMBOL = "USDTTMN";
@@ -12,15 +12,12 @@ const socket = io("https://api.wallex.ir", {
 
 const output = fs.createWriteStream("wallex_ws_probe.jsonl");
 
-let received = {
+const counts = {
   buyDepth: 0,
   sellDepth: 0
 };
 
-let firstMessage = {
-  buyDepth: null,
-  sellDepth: null
-};
+let connected = false;
 
 function log(record) {
   output.write(JSON.stringify({
@@ -30,6 +27,7 @@ function log(record) {
 }
 
 socket.on("connect", () => {
+  connected = true;
   console.log("CONNECTED:", socket.id);
 
   socket.emit("subscribe", {
@@ -39,30 +37,32 @@ socket.on("connect", () => {
   socket.emit("subscribe", {
     channel: `${SYMBOL}@sellDepth`
   });
-});
 
-socket.on("Broadcaster", (channel, data) => {
-  if (channel === `${SYMBOL}@buyDepth`) {
-    received.buyDepth++;
-  } else if (channel === `${SYMBOL}@sellDepth`) {
-    received.sellDepth++;
-  } else {
-    return;
-  }
+  socket.on("Broadcaster", (channel, data) => {
+    let key;
 
-  if (!firstMessage[channel.includes("buyDepth")
-    ? "buyDepth" : "sellDepth"]) {
-    const key = channel.includes("buyDepth")
-      ? "buyDepth" : "sellDepth";
+    if (channel === `${SYMBOL}@buyDepth`) {
+      key = "buyDepth";
+    } else if (channel === `${SYMBOL}@sellDepth`) {
+      key = "sellDepth";
+    } else {
+      return;
+    }
 
-    firstMessage[key] = data;
-  }
+    counts[key]++;
 
-  log({
-    channel,
-    data,
-    exchange_timestamp_present:
-      Boolean(data && (data.timestamp || data.lastUpdate))
+    log({
+      channel,
+      data,
+      payload_timestamp:
+        data && (
+          data.timestamp ||
+          data.lastUpdate ||
+          data.time
+        ) || null
+    });
+
+    console.log("MESSAGE:", channel, counts[key]);
   });
 });
 
@@ -75,18 +75,17 @@ socket.on("disconnect", reason => {
 });
 
 setTimeout(() => {
-  console.log("RESULT:", JSON.stringify({
-    symbol: SYMBOL,
-    duration_seconds: DURATION_MS / 1000,
-    received,
-    first_message: firstMessage
-  }, null, 2));
-
   log({
     type: "FINAL_SUMMARY",
+    connected,
     symbol: SYMBOL,
-    received,
-    first_message: firstMessage
+    duration_seconds: DURATION_MS / 1000,
+    counts
+  });
+
+  console.log("FINAL RESULT:", {
+    connected,
+    counts
   });
 
   socket.disconnect();
