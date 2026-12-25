@@ -1,93 +1,43 @@
-const io = require("socket.io-client");
-const fs = require("fs");
+const client = require("socket.io-client");
+const io = client.io || client;
+const https = require("https");
 
-const SYMBOL = "USDTTMN";
-const DURATION_MS = 5 * 60 * 1000;
+console.log("PACKAGE VERSION:",
+  require("socket.io-client/package.json").version);
+console.log("CLIENT TYPE:", typeof io);
 
-const socket = io("https://api.wallex.ir", {
-  transports: ["websocket"],
-  reconnection: false,
-  timeout: 15000
-});
+https.get("https://api.wallex.ir", response => {
+  console.log("HTTPS STATUS:", response.statusCode);
+  response.resume();
 
-const output = fs.createWriteStream("wallex_ws_probe.jsonl");
-
-const counts = {
-  buyDepth: 0,
-  sellDepth: 0
-};
-
-let connected = false;
-
-function log(record) {
-  output.write(JSON.stringify({
-    local_receive_time: new Date().toISOString(),
-    ...record
-  }) + "\n");
-}
-
-socket.on("connect", () => {
-  connected = true;
-  console.log("CONNECTED:", socket.id);
-
-  socket.emit("subscribe", {
-    channel: `${SYMBOL}@buyDepth`
+  const socket = io("https://api.wallex.ir", {
+    transports: ["websocket"],
+    reconnection: false,
+    timeout: 15000
   });
 
-  socket.emit("subscribe", {
-    channel: `${SYMBOL}@sellDepth`
-  });
+  socket.on("connect", () => {
+    console.log("CONNECTED:", socket.id);
 
-  socket.on("Broadcaster", (channel, data) => {
-    let key;
-
-    if (channel === `${SYMBOL}@buyDepth`) {
-      key = "buyDepth";
-    } else if (channel === `${SYMBOL}@sellDepth`) {
-      key = "sellDepth";
-    } else {
-      return;
-    }
-
-    counts[key]++;
-
-    log({
-      channel,
-      data,
-      payload_timestamp:
-        data && (
-          data.timestamp ||
-          data.lastUpdate ||
-          data.time
-        ) || null
+    socket.emit("subscribe", {
+      channel: "USDTTMN@sellDepth"
     });
 
-    console.log("MESSAGE:", channel, counts[key]);
-  });
-});
+    socket.emit("subscribe", {
+      channel: "USDTTMN@buyDepth"
+    });
 
-socket.on("connect_error", error => {
-  console.error("CONNECT_ERROR:", error.message);
-});
-
-socket.on("disconnect", reason => {
-  console.log("DISCONNECTED:", reason);
-});
-
-setTimeout(() => {
-  log({
-    type: "FINAL_SUMMARY",
-    connected,
-    symbol: SYMBOL,
-    duration_seconds: DURATION_MS / 1000,
-    counts
+    socket.on("Broadcaster", (channel, data) => {
+      console.log("MESSAGE:", channel, JSON.stringify(data));
+    });
   });
 
-  console.log("FINAL RESULT:", {
-    connected,
-    counts
+  socket.on("connect_error", error => {
+    console.log("SOCKET ERROR:", error.message);
+    console.log("ERROR DESCRIPTION:", error.description || null);
   });
 
-  socket.disconnect();
-  output.end();
-}, DURATION_MS);
+  setTimeout(() => socket.disconnect(), 30000);
+}).on("error", error => {
+  console.log("HTTPS ERROR:", error.message);
+});
