@@ -1,0 +1,9 @@
+{
+  "name": "crypto-arbitrage-research",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Read-only Wallex WebSocket diagnostics",
+  "dependencies": {
+    "socket.io-client": "2.5.0"
+  }
+}
