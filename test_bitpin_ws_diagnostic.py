@@ -197,52 +197,53 @@ class Verdicts(unittest.TestCase):
         self.push(c, "2026-12-26T06:00:00Z", T0 + timedelta(seconds=1))
         self.push(c, "2026-12-26T06:00:05Z", T0 + timedelta(seconds=6))
         r = report_for(c)
-        self.assertEqual(r["freshness_verified"], "YES")
-        self.assertEqual(r["arbitrage_data_usable"], "NO")  # no exchange sequence: gaps cannot be detected
-        self.assertEqual(r["timestamps_and_sequence"]["event_time_non_decreasing"], True)
+        self.assertEqual(r["freshness_verified"], "NOT_VERIFIED")
+        self.assertEqual(r["arbitrage_data_usable"], "NO")
+        self.assertEqual(r["event_time_checks"]["event_time_non_decreasing"], True)
+        self.assertEqual(r["event_time_checks"]["provenance"], "UNVERIFIED")
         self.assertFalse(r["timestamps_and_sequence"]["exchange_sequence_present"])
 
     def test_missing_event_time_not_verified(self):
         c, _ = make_collector()
         self.push(c, None, T0)
         r = report_for(c)
-        self.assertEqual(r["freshness_verified"], "NO")
+        self.assertEqual(r["freshness_verified"], "NOT_VERIFIED")
         self.assertEqual(r["arbitrage_data_usable"], "NO")
 
     def test_time_without_zone_not_verified(self):
         c, _ = make_collector()
         self.push(c, "2026-12-26T06:00:00", T0)
-        self.assertEqual(report_for(c)["freshness_verified"], "NO")
+        self.assertEqual(report_for(c)["freshness_verified"], "NOT_VERIFIED")
 
     def test_non_monotonic_not_verified(self):
         c, _ = make_collector()
         self.push(c, "2026-12-26T06:00:10Z", T0 + timedelta(seconds=11))
         self.push(c, "2026-12-26T06:00:05Z", T0 + timedelta(seconds=12))
         r = report_for(c)
-        self.assertEqual(r["freshness_verified"], "NO")
+        self.assertEqual(r["freshness_verified"], "NOT_VERIFIED")
         self.assertTrue(any("non-decreasing" in x for x in r["freshness_reasons_if_no"]))
 
     def test_stale_push_not_verified(self):
         c, _ = make_collector()
         self.push(c, "2026-12-26T06:00:00Z", T0 + timedelta(seconds=31))
-        self.assertEqual(report_for(c)["freshness_verified"], "NO")
+        self.assertEqual(report_for(c)["freshness_verified"], "NOT_VERIFIED")
 
     def test_future_event_time_not_verified(self):
         c, _ = make_collector()
         self.push(c, "2026-12-26T06:00:10Z", T0)
-        self.assertEqual(report_for(c)["freshness_verified"], "NO")
+        self.assertEqual(report_for(c)["freshness_verified"], "NOT_VERIFIED")
 
     def test_boundary_values(self):
         c, _ = make_collector()
         c.subscribed[d.CHANNEL_ORDERBOOK] = True
         self.push(c, "2026-12-26T06:00:00Z", T0 + timedelta(seconds=30))   # exactly 30 s old
         self.push(c, "2026-12-26T06:00:35Z", T0 + timedelta(seconds=30))   # exactly 5 s in future
-        self.assertEqual(report_for(c)["freshness_verified"], "YES")
+        self.assertEqual(report_for(c)["freshness_verified"], "NOT_VERIFIED")
 
     def test_no_pushes_is_no(self):
         c, _ = make_collector()
         r = report_for(c)
-        self.assertEqual(r["freshness_verified"], "NO")
+        self.assertEqual(r["freshness_verified"], "NOT_VERIFIED")
         self.assertEqual(r["arbitrage_data_usable"], "NO")
         self.assertTrue(r["arbitrage_data_usable_reasons_if_no"])
 
@@ -250,7 +251,7 @@ class Verdicts(unittest.TestCase):
         c, _ = make_collector()
         self.push(c, "2026-12-26T06:00:00Z", T0 + timedelta(seconds=1))
         r = report_for(c)
-        self.assertEqual(r["freshness_verified"], "YES")
+        self.assertEqual(r["freshness_verified"], "NOT_VERIFIED")
         self.assertEqual(r["arbitrage_data_usable"], "NO")
 
     def test_last_push_must_still_be_fresh_at_test_end(self):
@@ -258,8 +259,8 @@ class Verdicts(unittest.TestCase):
         c.subscribed[d.CHANNEL_ORDERBOOK] = True
         self.push(c, "2026-12-26T06:00:00Z", T0 + timedelta(seconds=1))
         r = report_for(c, finished=T0 + timedelta(seconds=40))
-        self.assertEqual(r["freshness_verified"], "NO")
-        self.assertTrue(any("at test end" in x for x in r["freshness_reasons_if_no"]))
+        self.assertEqual(r["freshness_verified"], "NOT_VERIFIED")
+        self.assertTrue(any("provenance" in x for x in r["freshness_reasons_if_no"]))
 
     def test_wrong_symbol_is_rejected(self):
         c, _ = make_collector()
@@ -300,8 +301,7 @@ class Verdicts(unittest.TestCase):
         text = json.dumps(r, ensure_ascii=False)
         self.assertIn('"trading_enabled": false', text)
         self.assertIn('"api_key_used": false', text)
-        self.assertTrue(r["interpretation"]["rest_vs_websocket"]["first_push_vs_start_snapshot"]
-                        ["top_levels_identical"])
+        self.assertEqual(r["interpretation"]["rest_vs_websocket"]["status"], "inconclusive")
         self.assertFalse(r["rest_snapshot"]["has_exchange_timestamp"])
         self.assertNotIn("book", r["rest_snapshot"]["start"])
 
@@ -482,6 +482,8 @@ class Recovery(unittest.TestCase):
         c.recovery_positions = {d.CHANNEL_ORDERBOOK: {"epoch": "e", "offset": 10}}
         c.recovery_requested[d.CHANNEL_ORDERBOOK] = True
         c.recovery_results[d.CHANNEL_ORDERBOOK] = {"recovered": True, "recoverable": True}
+        c.offset_state[d.CHANNEL_ORDERBOOK] = {"epoch": "e", "last_offset": 10,
+                                               "expected_offset": 11, "continuity_verified": True}
         self.assertEqual(d.recovery_verdict(c), ("YES", []))
         c.recovery_results[d.CHANNEL_ORDERBOOK] = {"recovered": False}
         status, reasons = d.recovery_verdict(c)
@@ -546,6 +548,68 @@ class Recovery(unittest.TestCase):
         self.assertEqual(sleeps, [7])
         self.assertTrue(all(conn.closed for conn in connections))
         self.assertIs(c.recovery_results[d.CHANNEL_ORDERBOOK]["recovered"], True)
+
+
+    def test_recovered_publications_advance_cursor_to_last_recovered_offset(self):
+        c, _ = make_collector()
+        c.offset_state[d.CHANNEL_ORDERBOOK] = {"epoch": "epoch-1", "last_offset": 299,
+                                               "expected_offset": 300, "continuity_verified": True}
+        c.recovery_mode = True
+        c._accept_subscription(d.CHANNEL_ORDERBOOK, {
+            "epoch": "epoch-1", "offset": 299, "recovered": True,
+            "publications": [{"offset": 300, "data": {}}, {"offset": 301, "data": {}}],
+        })
+        self.assertEqual(c.last_offsets[d.CHANNEL_ORDERBOOK], 301)
+        self.assertEqual(c.offset_state[d.CHANNEL_ORDERBOOK]["expected_offset"], 302)
+        self.assertTrue(c.offset_state[d.CHANNEL_ORDERBOOK]["continuity_verified"])
+
+    def test_recovered_publication_gap_is_rejected(self):
+        c, _ = make_collector()
+        c.offset_state[d.CHANNEL_ORDERBOOK] = {"epoch": "e", "last_offset": 10,
+                                               "expected_offset": 11, "continuity_verified": True}
+        c.recovery_mode = True
+        c._accept_subscription(d.CHANNEL_ORDERBOOK, {
+            "epoch": "e", "offset": 10, "recovered": True,
+            "publications": [{"offset": 12, "data": {}}],
+        })
+        self.assertFalse(c.offset_state[d.CHANNEL_ORDERBOOK]["continuity_verified"])
+        self.assertTrue(c.offset_issues)
+
+    def test_live_push_after_recovery_uses_last_recovered_offset(self):
+        c, _ = make_collector()
+        c.offset_state[d.CHANNEL_ORDERBOOK] = {"epoch": "e", "last_offset": 299,
+                                               "expected_offset": 300, "continuity_verified": True}
+        c.recovery_mode = True
+        c._accept_subscription(d.CHANNEL_ORDERBOOK, {
+            "epoch": "e", "offset": 299, "recovered": True,
+            "publications": [{"offset": 300, "data": {}}, {"offset": 301, "data": {}}],
+        })
+        c._check_publication_offset(d.CHANNEL_ORDERBOOK, {"offset": 302})
+        self.assertTrue(c.offset_state[d.CHANNEL_ORDERBOOK]["continuity_verified"])
+        self.assertEqual(c.last_offsets[d.CHANNEL_ORDERBOOK], 302)
+
+    def test_epoch_change_invalidates_recovery_continuity(self):
+        c, _ = make_collector()
+        c.offset_state[d.CHANNEL_ORDERBOOK] = {"epoch": "old", "last_offset": 10,
+                                               "expected_offset": 11, "continuity_verified": True}
+        c.recovery_mode = True
+        c._accept_subscription(d.CHANNEL_ORDERBOOK, {"epoch": "new", "offset": 2, "recovered": True})
+        self.assertFalse(c.offset_state[d.CHANNEL_ORDERBOOK]["continuity_verified"])
+        self.assertIn("epoch changed", c.offset_issues[0]["reason"])
+
+    def test_live_duplicate_or_gap_offset_is_rejected(self):
+        c, _ = make_collector()
+        c.offset_state[d.CHANNEL_ORDERBOOK] = {"epoch": "e", "last_offset": 20,
+                                               "expected_offset": 21, "continuity_verified": True}
+        c._check_publication_offset(d.CHANNEL_ORDERBOOK, {"offset": 20})
+        self.assertFalse(c.offset_state[d.CHANNEL_ORDERBOOK]["continuity_verified"])
+
+    def test_heartbeat_does_not_create_subscription_or_freshness_proof(self):
+        c, _ = make_collector()
+        replies = c.handle_frame("{}", T0)
+        self.assertEqual(replies, ["{}"])
+        self.assertFalse(c.subscribed.get(d.CHANNEL_ORDERBOOK, False))
+        self.assertFalse(c.offset_state)
 
 
 class Safety(unittest.TestCase):
