@@ -37,6 +37,8 @@ CHANNEL_MARKET = "market:%s" % SYMBOL
 CHANNELS = [CHANNEL_ORDERBOOK, CHANNEL_MARKET]
 
 TEST_SECONDS = 180
+RECOVERY_GAP_SECONDS = 5
+RECOVERY_TEST_SECONDS = 60
 REQUIRED_LEVELS = 5          # protocol v1.6 section 5: top five levels
 MAX_AGE_SECONDS = 30.0       # protocol v1.6 section 3: order-book age <= 30 s
 SKEW_TOLERANCE_SECONDS = 5.0  # protocol v1.6 section 3: receive-time delta <= 5 s
@@ -183,7 +185,15 @@ class Collector:
         self.connect_info = {}
         self.subscribed = {}                 # channel -> True / False
         self.subscribe_errors = {}           # channel -> error object
-        self.subscribe_results = {}          # channel -> reply body
+        self.subscribe_results = {}          # latest channel -> reply body
+        self.initial_subscription_results = {}
+        self.recovery_results = {}
+        self.subscription_history = {}       # channel -> list of subscription replies
+        self.pending_subscriptions = {}      # command id -> channel
+        self.recovery_positions = None       # channel -> {epoch, offset}
+        self.recovery_mode = False
+        self.last_offsets = {}               # channel -> last observed Centrifugo offset
+        self.recovery_requested = {}
         self.next_id = 3
         self.errors = []
         self.disconnects = []
@@ -205,8 +215,26 @@ class Collector:
     def connect_command(self):
         return json.dumps({"id": 1, "connect": {"name": "crypto-arbitrage-research-diagnostic"}})
 
-    def subscribe_command(self, channel, command_id):
-        return json.dumps({"id": command_id, "subscribe": {"channel": channel}})
+    def subscribe_command(self, channel, command_id, recovery_position=None):
+        request = {"channel": channel}
+        if recovery_position is not None:
+            # Centrifugo protocol: recover a positioned subscription from its epoch/offset.
+            request.update({"recover": True, "epoch": recovery_position["epoch"],
+                            "offset": recovery_position["offset"]})
+        return json.dumps({"id": command_id, "subscribe": request})
+
+    def positions_for_recovery(self):
+        """Return only positions backed by a server epoch and a numeric channel offset."""
+        positions = {}
+        for channel in CHANNELS:
+            initial = self.initial_subscription_results.get(channel, {})
+            epoch = initial.get("epoch") if isinstance(initial, dict) else None
+            offset = self.last_offsets.get(channel)
+            if offset is None and isinstance(initial, dict):
+                offset = initial.get("offset")
+            if isinstance(epoch, str) and epoch and isinstance(offset, int) and not isinstance(offset, bool):
+                positions[channel] = {"epoch": epoch, "offset": offset}
+        return positions
 
     # -- incoming frames ----------------------------------------------------
     def handle_frame(self, raw, received_at):
@@ -246,15 +274,29 @@ class Collector:
             self.connect_info = {k: body.get(k) for k in ("ping", "pong", "version", "expires")
                                  if k in body}
             for index, channel in enumerate(CHANNELS):
-                replies.append(self.subscribe_command(channel, 2 + index))
+                command_id = 2 + index
+                self.pending_subscriptions[command_id] = channel
+                position = None
+                if self.recovery_mode and self.recovery_positions:
+                    position = self.recovery_positions.get(channel)
+                self.recovery_requested[channel] = position is not None
+                replies.append(self.subscribe_command(channel, command_id, position))
             return replies
         if "push" in payload and isinstance(payload["push"], dict):
             self._on_push(payload["push"], received_at)
             return replies
-        if payload.get("id") in (2, 3) and "subscribe" in payload:
-            channel = CHANNELS[payload["id"] - 2]
+        if "subscribe" in payload and (payload.get("id") in self.pending_subscriptions
+                                       or payload.get("id") in (2, 3)):
+            command_id = payload["id"]
+            channel = self.pending_subscriptions.pop(command_id, CHANNELS[command_id - 2])
+            result = payload["subscribe"] if isinstance(payload["subscribe"], dict) else {}
             self.subscribed[channel] = True
-            self.subscribe_results[channel] = payload["subscribe"]
+            self.subscribe_results[channel] = result
+            self.subscription_history.setdefault(channel, []).append(result)
+            if self.recovery_mode:
+                self.recovery_results[channel] = result
+            else:
+                self.initial_subscription_results[channel] = result
             return replies
         return replies
 
@@ -262,10 +304,12 @@ class Collector:
         command_id = payload.get("id")
         if command_id == 1:
             self.errors.append({"stage": "connect", "detail": payload["error"]})
-        elif command_id in (2, 3):
-            channel = CHANNELS[command_id - 2]
+        elif command_id in self.pending_subscriptions or command_id in (2, 3):
+            channel = self.pending_subscriptions.pop(command_id, CHANNELS[command_id - 2])
             self.subscribed[channel] = False
             self.subscribe_errors[channel] = payload["error"]
+            if self.recovery_mode:
+                self.recovery_results[channel] = {"error": payload["error"]}
         else:
             self.errors.append({"stage": "command_%s" % command_id, "detail": payload["error"]})
 
@@ -275,6 +319,8 @@ class Collector:
         data = pub.get("data") if isinstance(pub, dict) else None
         if isinstance(pub, dict) and "offset" in pub:
             self.pub_offsets.append(pub["offset"])
+            if channel in CHANNELS and isinstance(pub["offset"], int) and not isinstance(pub["offset"], bool):
+                self.last_offsets[channel] = pub["offset"]
         if channel == CHANNEL_ORDERBOOK:
             self._on_orderbook(data, received_at)
         elif channel == CHANNEL_MARKET:
@@ -353,6 +399,21 @@ def freshness_verdict(collector):
     return verdict, reasons, stats(latencies), monotonic
 
 
+def recovery_verdict(collector):
+    orderbook = collector.recovery_results.get(CHANNEL_ORDERBOOK, {})
+    if not collector.recovery_positions or CHANNEL_ORDERBOOK not in collector.recovery_positions:
+        return "NO", ["no valid orderbook epoch/offset was available for a recovery request"]
+    if not collector.recovery_requested.get(CHANNEL_ORDERBOOK):
+        return "NO", ["orderbook recovery subscription was not requested"]
+    if not isinstance(orderbook, dict) or orderbook.get("error"):
+        return "NO", ["orderbook recovery subscription failed"]
+    if orderbook.get("recovered") is True:
+        return "YES", []
+    if orderbook.get("recovered") is False:
+        return "NO", ["server did not confirm recovery (recovered=false); this may mean no recoverable publications were available"]
+    return "NO", ["server recovery acknowledgement did not include a boolean recovered field"]
+
+
 def build_report(collector, rest_start, rest_end, started, finished, duration):
     ob_total = len(collector.ob_pushes) + collector.ob_invalid
     collector.finished_at = finished
@@ -367,6 +428,8 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
         reconcile = reconcile or {}
         reconcile["last_push_vs_end_snapshot"] = compare_books(
             rest_end["book"], collector.ob_pushes[-1]["book"])
+
+    recovery_status, recovery_reasons = recovery_verdict(collector)
 
     usable_reasons = []
     if not collector.ob_pushes:
@@ -463,6 +526,18 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "exchange_sequence_candidates": collector.sequence_candidates,
             "exchange_sequence_present": len(collector.sequence_candidates) > 0,
         },
+        "recovery_test": {
+            "disconnect_gap_seconds": RECOVERY_GAP_SECONDS,
+            "recovery_session_seconds": RECOVERY_TEST_SECONDS,
+            "positions_used": collector.recovery_positions or {},
+            "requests_sent": collector.recovery_requested,
+            "subscription_results": collector.recovery_results,
+            "subscription_history": collector.subscription_history,
+            "last_channel_offsets": collector.last_offsets,
+            "recovery_verified": recovery_status,
+            "recovery_reasons_if_no": recovery_reasons,
+            "note": "recovered=true is the positive server acknowledgement; channel offsets are Centrifugo positions, not exchange sequence numbers."
+        },
         "freshness_verified": verdict,
         "freshness_reasons_if_no": freshness_reasons,
         "freshness_scope": "websocket orderbook pushes only; REST snapshots carry no timestamp",
@@ -550,6 +625,23 @@ def run_websocket(connect_fn, collector, duration, now_fn=utc_now, mono_fn=time.
             pass
 
 
+def run_websocket_with_recovery(connect_fn, collector, initial_duration, recovery_duration,
+                                disconnect_gap=RECOVERY_GAP_SECONDS, now_fn=utc_now,
+                                mono_fn=time.monotonic, sleep_fn=time.sleep):
+    """Run a normal subscription, disconnect deliberately, then resubscribe from saved positions."""
+    run_websocket(connect_fn, collector, initial_duration, now_fn=now_fn, mono_fn=mono_fn)
+    positions = collector.positions_for_recovery()
+    collector.recovery_positions = positions
+    collector.recovery_mode = True
+    for channel in CHANNELS:
+        collector.subscribed[channel] = False
+    collector.log({"source": "recovery_test", "event": "intentional_disconnect_complete",
+                   "at_utc": iso(now_fn()), "disconnect_gap_seconds": disconnect_gap,
+                   "positions": positions})
+    sleep_fn(disconnect_gap)
+    run_websocket(connect_fn, collector, recovery_duration, now_fn=now_fn, mono_fn=mono_fn)
+
+
 def live_connect():
     import websocket  # websocket-client
     return websocket.create_connection(WS_URL, timeout=1.0)
@@ -572,7 +664,7 @@ def main():
     print("REST SNAPSHOT (start):", "OK" if rest_start["ok"] else "FAILED", rest_start.get("error"))
 
     collector = Collector(log)
-    run_websocket(live_connect, collector, TEST_SECONDS)
+    run_websocket_with_recovery(live_connect, collector, TEST_SECONDS, RECOVERY_TEST_SECONDS)
 
     rest_end = fetch_rest_snapshot(rest_url, log)
     print("REST SNAPSHOT (end):", "OK" if rest_end["ok"] else "FAILED", rest_end.get("error"))
@@ -587,6 +679,8 @@ def main():
     print("ORDERBOOK PUSHES:", report["messages"]["orderbook_pushes_valid"],
           "| MARKET PUSHES:", report["messages"]["market_pushes"])
     print("FRESHNESS VERIFIED:", report["freshness_verified"], report["freshness_reasons_if_no"])
+    print("RECOVERY VERIFIED:", report["recovery_test"]["recovery_verified"],
+          report["recovery_test"]["recovery_reasons_if_no"])
     print("ARBITRAGE DATA USABLE:", report["arbitrage_data_usable"],
           report["arbitrage_data_usable_reasons_if_no"])
     print("REPORT SAVED:", REPORT_PATH, "|", LOG_PATH)
