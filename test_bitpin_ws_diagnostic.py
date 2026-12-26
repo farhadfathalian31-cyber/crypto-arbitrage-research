@@ -361,15 +361,16 @@ class RestWebSocketReconciliation(unittest.TestCase):
         result = d.perform_rest_ws_comparison(c, lambda: self.rest_result(changed))
         self.assertEqual(result["status"], "different")
 
-    def test_publication_during_rest_request_is_inconclusive(self):
+    def test_publication_during_rest_request_is_included_as_candidate(self):
         c = self.make_ready_collector()
         def fetch():
             c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK,
                                       ob_data(b=bids(top=290610))), T0 + timedelta(milliseconds=200))
             return self.rest_result()
         result = d.perform_rest_ws_comparison(c, fetch)
-        self.assertEqual(result["status"], "inconclusive")
-        self.assertIn("publication arrived", result["reason"])
+        self.assertEqual(result["status"], "match")
+        self.assertEqual(result["candidate_count"], 2)
+        self.assertIn(result["matched_candidate_index"], (0, 1))
 
     def test_receive_time_skew_over_two_seconds_is_inconclusive(self):
         c = self.make_ready_collector()
@@ -720,3 +721,47 @@ class Safety(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+class Stage2RegressionTests(unittest.TestCase):
+    def test_recovery_verdict_is_independent_per_channel(self):
+        c, _ = make_collector()
+        c.recovery_positions = {
+            d.CHANNEL_ORDERBOOK: {"epoch": "ob", "offset": 10},
+            d.CHANNEL_MARKET: {"epoch": "mkt", "offset": 20},
+        }
+        c.recovery_requested = {d.CHANNEL_ORDERBOOK: True, d.CHANNEL_MARKET: True}
+        c.recovery_results = {
+            d.CHANNEL_ORDERBOOK: {"recovered": False},
+            d.CHANNEL_MARKET: {"recovered": True},
+        }
+        c.offset_state = {
+            d.CHANNEL_ORDERBOOK: {"continuity_verified": False},
+            d.CHANNEL_MARKET: {"continuity_verified": True},
+        }
+        self.assertEqual(d.recovery_verdict(c, d.CHANNEL_ORDERBOOK)[0], "NO")
+        self.assertEqual(d.recovery_verdict(c, d.CHANNEL_MARKET), ("YES", []))
+
+    def test_same_offset_with_different_content_is_reported(self):
+        c, _ = make_collector()
+        c.offset_state[d.CHANNEL_MARKET] = {
+            "epoch": "epoch-a", "last_offset": 4,
+            "expected_offset": 5, "continuity_verified": True}
+        c._on_push({"channel": d.CHANNEL_MARKET,
+                    "pub": {"offset": 5, "epoch": "epoch-a", "data": {"event": "trade", "price": "1"}}}, T0)
+        c._on_push({"channel": d.CHANNEL_MARKET,
+                    "pub": {"offset": 5, "epoch": "epoch-a", "data": {"event": "trade", "price": "2"}}}, T0)
+        self.assertEqual(c.duplicate_publications, 1)
+        self.assertEqual(c.duplicate_hash_conflicts, 1)
+        self.assertTrue(any("different content" in x["reason"] for x in c.offset_issues))
+
+    def test_heartbeat_statistics_are_scoped_to_connection(self):
+        c, _ = make_collector()
+        c.active_connection_id = "connection_1"
+        c.handle_frame("{}", T0)
+        c.handle_frame("{}", T0 + timedelta(seconds=3))
+        c.active_connection_id = "connection_2"
+        c.handle_frame("{}", T0 + timedelta(seconds=10))
+        self.assertEqual(c.heartbeat_by_connection["connection_1"]["count"], 2)
+        self.assertEqual(c.heartbeat_by_connection["connection_1"]["max_gap_seconds"], 3)
+        self.assertEqual(c.heartbeat_by_connection["connection_2"]["count"], 1)
+        self.assertEqual(c.heartbeat_by_connection["connection_2"]["max_gap_seconds"], 0)
