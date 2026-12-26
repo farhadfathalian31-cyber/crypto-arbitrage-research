@@ -1,0 +1,37 @@
+
+name: Bitpin REST Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install requests
+        run: pip install requests==2.32.5
+
+      - name: Run public read-only probe
+        run: python bitpin_probe.py
+
+      - name: Upload diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitpin-rest-probe
+          path: bitpin_probe.json
+          if-no-files-found: warn
+          retention-days: 7
