@@ -166,6 +166,23 @@ class Frames(unittest.TestCase):
         self.assertEqual(c.sequence_candidates[0]["value"], 77)
         self.assertEqual(c.pub_offsets, [5])
 
+    def test_duplicate_publication_is_logged_but_processed_once(self):
+        c, records = make_collector()
+        raw = push_frame(d.CHANNEL_ORDERBOOK, ob_data(), offset=11)
+        c.handle_frame(raw, T0)
+        c.handle_frame(raw, T0 + timedelta(milliseconds=5))
+        self.assertEqual(len(c.ob_pushes), 1)
+        self.assertEqual(c.orderbook_publication_count, 1)
+        self.assertEqual(c.duplicate_publications, 1)
+        self.assertEqual(len(records), 2)  # both raw frames retained for audit
+
+    def test_same_offset_on_different_channels_is_not_a_duplicate(self):
+        c, _ = make_collector()
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data(), offset=11), T0)
+        c.handle_frame(push_frame(d.CHANNEL_MARKET, {"event": "ticker"}, offset=11), T0)
+        self.assertEqual(c.duplicate_publications, 0)
+        self.assertEqual(c.market_pushes, 1)
+
     def test_raw_frames_logged_unmodified(self):
         c, records = make_collector()
         raw = '{"push": {"channel":"orderbook:USDT_IRT",  "pub": {"data": {"x": 1.50}}}}'
@@ -292,6 +309,13 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(r["arbitrage_data_usable"], "NO")
         self.assertEqual(r["interpretation"]["book_problems"], {"crossed book": 1})
 
+    def test_trailing_silence_is_included_in_report(self):
+        c, _ = make_collector()
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data()), T0)
+        report = report_for(c, finished=T0 + timedelta(seconds=45))
+        self.assertEqual(report["messages"]["max_orderbook_silence_seconds"], 45.0)
+        self.assertTrue(report["messages"]["silent_gap_over_protocol_threshold"])
+
     def test_report_is_json_serializable_and_flags(self):
         c, _ = make_collector()
         self.push(c, "2026-12-26T06:00:00Z", T0 + timedelta(seconds=1))
@@ -304,6 +328,66 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(r["interpretation"]["rest_vs_websocket"]["status"], "inconclusive")
         self.assertFalse(r["rest_snapshot"]["has_exchange_timestamp"])
         self.assertNotIn("book", r["rest_snapshot"]["start"])
+
+
+class RestWebSocketReconciliation(unittest.TestCase):
+    def make_ready_collector(self):
+        c, _ = make_collector()
+        c.subscribed[d.CHANNEL_ORDERBOOK] = True
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data()), T0)
+        return c
+
+    def rest_result(self, book=None, received_at=T0 + timedelta(milliseconds=500), ok=True):
+        book = book or d.normalize_book(bids(), asks())
+        return {
+            "ok": ok, "book": book if ok else None,
+            "received_at_utc": d.iso(received_at),
+            "request_started_at_utc": d.iso(T0),
+            "bids": len(book["bids"]) if book else None,
+            "asks": len(book["asks"]) if book else None,
+            "problems": d.book_problems(book) if book else ["missing book"],
+        }
+
+    def test_matching_books_within_local_receive_window(self):
+        c = self.make_ready_collector()
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result())
+        self.assertEqual(result["status"], "match")
+        self.assertTrue(result["comparison"]["top_levels_identical"])
+        self.assertEqual(result["comparison_depth"], 5)
+
+    def test_different_books_report_different(self):
+        c = self.make_ready_collector()
+        changed = d.normalize_book(bids(top=290600), asks())
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result(changed))
+        self.assertEqual(result["status"], "different")
+
+    def test_publication_during_rest_request_is_inconclusive(self):
+        c = self.make_ready_collector()
+        def fetch():
+            c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK,
+                                      ob_data(b=bids(top=290610))), T0 + timedelta(milliseconds=200))
+            return self.rest_result()
+        result = d.perform_rest_ws_comparison(c, fetch)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIn("publication arrived", result["reason"])
+
+    def test_receive_time_skew_over_two_seconds_is_inconclusive(self):
+        c = self.make_ready_collector()
+        result = d.perform_rest_ws_comparison(
+            c, lambda: self.rest_result(received_at=T0 + timedelta(seconds=3)))
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIn("exceed", result["reason"])
+
+    def test_failed_rest_is_inconclusive(self):
+        c = self.make_ready_collector()
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result(ok=False))
+        self.assertEqual(result["status"], "inconclusive")
+
+    def test_unconfirmed_subscription_is_inconclusive(self):
+        c = self.make_ready_collector()
+        c.subscribed[d.CHANNEL_ORDERBOOK] = False
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result())
+        self.assertEqual(result["status"], "inconclusive")
 
 
 class FakeResponse:
