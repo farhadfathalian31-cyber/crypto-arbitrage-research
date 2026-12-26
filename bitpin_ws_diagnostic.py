@@ -192,7 +192,10 @@ class Collector:
         self.pending_subscriptions = {}      # command id -> channel
         self.recovery_positions = None       # channel -> {epoch, offset}
         self.recovery_mode = False
-        self.last_offsets = {}               # channel -> last observed Centrifugo offset
+        self.last_offsets = {}               # channel -> last accepted Centrifugo offset
+        self.offset_state = {}                # channel -> epoch and expected next offset
+        self.offset_issues = []
+        self.recovery_publications = {}       # publications embedded in recovery subscribe replies
         self.recovery_requested = {}
         self.next_id = 3
         self.errors = []
@@ -235,6 +238,95 @@ class Collector:
             if isinstance(epoch, str) and epoch and isinstance(offset, int) and not isinstance(offset, bool):
                 positions[channel] = {"epoch": epoch, "offset": offset}
         return positions
+
+    def _offset_issue(self, channel, reason, details=None):
+        item = {"channel": channel, "reason": reason}
+        if details is not None:
+            item["details"] = details
+        self.offset_issues.append(item)
+        state = self.offset_state.get(channel)
+        if state is not None:
+            state["continuity_verified"] = False
+
+    def _accept_subscription(self, channel, result):
+        if not isinstance(result, dict):
+            self._offset_issue(channel, "subscription acknowledgement is not an object")
+            return
+        epoch, offset = result.get("epoch"), result.get("offset")
+        if not isinstance(epoch, str) or not epoch:
+            self._offset_issue(channel, "subscription acknowledgement has no epoch")
+            return
+        if not isinstance(offset, int) or isinstance(offset, bool):
+            self._offset_issue(channel, "subscription acknowledgement has no integer offset")
+            return
+        previous = self.offset_state.get(channel)
+        if not self.recovery_mode or previous is None:
+            self.offset_state[channel] = {"epoch": epoch, "last_offset": offset,
+                                          "expected_offset": offset + 1,
+                                          "continuity_verified": True}
+            self.last_offsets[channel] = offset
+            return
+        if epoch != previous["epoch"]:
+            self._offset_issue(channel, "epoch changed during recovery",
+                               {"old_epoch": previous["epoch"], "new_epoch": epoch})
+            self.offset_state[channel] = {"epoch": epoch, "last_offset": offset,
+                                          "expected_offset": offset + 1,
+                                          "continuity_verified": False}
+            self.last_offsets[channel] = offset
+            return
+        pubs = result.get("publications", [])
+        if pubs is None:
+            pubs = []
+        if not isinstance(pubs, list):
+            self._offset_issue(channel, "recovery publications is not a list")
+            return
+        self.recovery_publications[channel] = pubs
+        expected = previous["last_offset"] + 1
+        last = previous["last_offset"]
+        for index, publication in enumerate(pubs):
+            if not isinstance(publication, dict):
+                self._offset_issue(channel, "malformed recovered publication", {"index": index})
+                continue
+            pub_epoch = publication.get("epoch", epoch)
+            pub_offset = publication.get("offset")
+            if pub_epoch != epoch:
+                self._offset_issue(channel, "recovered publication epoch mismatch", {"index": index})
+                continue
+            if not isinstance(pub_offset, int) or isinstance(pub_offset, bool):
+                self._offset_issue(channel, "recovered publication offset is not an integer", {"index": index})
+                continue
+            if pub_offset != expected:
+                self._offset_issue(channel, "recovered publication offset gap/duplicate",
+                                   {"expected": expected, "actual": pub_offset})
+            expected = pub_offset + 1
+            last = pub_offset
+        # Observed Bitpin/Centrifugo response may retain the requested offset;
+        # the last recovered publication is the correct next cursor when present.
+        self.offset_state[channel] = {"epoch": epoch, "last_offset": last,
+                                      "expected_offset": last + 1,
+                                      "continuity_verified": previous.get("continuity_verified", True)
+                                      and not any(x["channel"] == channel for x in self.offset_issues)}
+        self.last_offsets[channel] = last
+
+    def _check_publication_offset(self, channel, pub):
+        if not isinstance(pub, dict) or "offset" not in pub:
+            self._offset_issue(channel, "publication has no Centrifugo offset")
+            return
+        offset = pub.get("offset")
+        if not isinstance(offset, int) or isinstance(offset, bool):
+            self._offset_issue(channel, "publication offset is not an integer")
+            return
+        state = self.offset_state.get(channel)
+        if state is None:
+            self._offset_issue(channel, "publication received without subscription cursor", {"actual": offset})
+            return
+        expected = state["expected_offset"]
+        if offset != expected:
+            self._offset_issue(channel, "publication offset gap/duplicate/reversal",
+                               {"expected": expected, "actual": offset})
+        state["last_offset"] = offset
+        state["expected_offset"] = offset + 1
+        self.last_offsets[channel] = offset
 
     # -- incoming frames ----------------------------------------------------
     def handle_frame(self, raw, received_at):
@@ -297,6 +389,7 @@ class Collector:
                 self.recovery_results[channel] = result
             else:
                 self.initial_subscription_results[channel] = result
+            self._accept_subscription(channel, result)
             return replies
         return replies
 
@@ -319,8 +412,8 @@ class Collector:
         data = pub.get("data") if isinstance(pub, dict) else None
         if isinstance(pub, dict) and "offset" in pub:
             self.pub_offsets.append(pub["offset"])
-            if channel in CHANNELS and isinstance(pub["offset"], int) and not isinstance(pub["offset"], bool):
-                self.last_offsets[channel] = pub["offset"]
+        if channel in CHANNELS:
+            self._check_publication_offset(channel, pub)
         if channel == CHANNEL_ORDERBOOK:
             self._on_orderbook(data, received_at)
         elif channel == CHANNEL_MARKET:
@@ -372,14 +465,15 @@ def stats(values):
 
 
 def freshness_verdict(collector):
+    """Check event_time formatting/order/relative latency; never certify its provenance."""
     reasons = []
     pushes = collector.ob_pushes
     if not pushes:
-        return "NO", ["no valid orderbook push was received"], None, None
+        return "NOT_VERIFIED", ["no valid orderbook push was received"], None, None
     with_time = [p for p in pushes if p["event_time"] is not None]
     if len(with_time) < len(pushes):
-        reasons.append("%d of %d orderbook pushes have no parsable event_time"
-                       % (len(pushes) - len(with_time), len(pushes)))
+        reasons.append("%d of %d orderbook pushes have no parsable event_time" %
+                       (len(pushes) - len(with_time), len(pushes)))
     latencies = [(p["received_at"] - p["event_time"]).total_seconds() for p in with_time]
     times = [p["event_time"] for p in with_time]
     monotonic = all(times[i] <= times[i + 1] for i in range(len(times) - 1))
@@ -387,32 +481,28 @@ def freshness_verdict(collector):
         reasons.append("event_time is not non-decreasing in arrival order")
     if latencies:
         if min(latencies) < -SKEW_TOLERANCE_SECONDS:
-            reasons.append("event_time is in the future by more than %.0f s (clock skew?)"
-                           % SKEW_TOLERANCE_SECONDS)
+            reasons.append("event_time is in the future by more than %.0f s (clock skew?)" % SKEW_TOLERANCE_SECONDS)
         if max(latencies) > MAX_AGE_SECONDS:
-            reasons.append("a push arrived more than %.0f s after its event_time" % MAX_AGE_SECONDS)
-    if collector.last_ob_push_at is not None and collector.finished_at is not None:
-        final_age = (collector.finished_at - collector.last_ob_push_at).total_seconds()
-        if final_age > MAX_AGE_SECONDS:
-            reasons.append("last valid orderbook push was %.3f s old at test end" % final_age)
-    verdict = "YES" if not reasons else "NO"
-    return verdict, reasons, stats(latencies), monotonic
-
+            reasons.append("receive minus event_time exceeded %.0f s" % MAX_AGE_SECONDS)
+    reasons.append("event_time provenance is undocumented and unverified")
+    return "NOT_VERIFIED", reasons, stats(latencies), monotonic
 
 def recovery_verdict(collector):
-    orderbook = collector.recovery_results.get(CHANNEL_ORDERBOOK, {})
-    if not collector.recovery_positions or CHANNEL_ORDERBOOK not in collector.recovery_positions:
-        return "NO", ["no valid orderbook epoch/offset was available for a recovery request"]
+    result = collector.recovery_results.get(CHANNEL_ORDERBOOK, {})
+    if CHANNEL_ORDERBOOK not in (collector.recovery_positions or {}):
+        return "NO", ["no valid orderbook epoch/offset was available for recovery"]
     if not collector.recovery_requested.get(CHANNEL_ORDERBOOK):
-        return "NO", ["orderbook recovery subscription was not requested"]
-    if not isinstance(orderbook, dict) or orderbook.get("error"):
+        return "NO", ["orderbook recovery was not requested"]
+    if not isinstance(result, dict) or result.get("error"):
         return "NO", ["orderbook recovery subscription failed"]
-    if orderbook.get("recovered") is True:
-        return "YES", []
-    if orderbook.get("recovered") is False:
-        return "NO", ["server did not confirm recovery (recovered=false); this may mean no recoverable publications were available"]
-    return "NO", ["server recovery acknowledgement did not include a boolean recovered field"]
-
+    if result.get("recovered") is not True:
+        return "NO", ["server did not confirm recovered=true"]
+    state = collector.offset_state.get(CHANNEL_ORDERBOOK, {})
+    if not state.get("continuity_verified"):
+        return "NO", ["orderbook epoch/offset continuity was not verified"]
+    if any(item.get("channel") == CHANNEL_ORDERBOOK for item in collector.offset_issues):
+        return "NO", ["orderbook offset/epoch validation reported an issue"]
+    return "YES", []
 
 def build_report(collector, rest_start, rest_end, started, finished, duration):
     ob_total = len(collector.ob_pushes) + collector.ob_invalid
@@ -420,14 +510,10 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
     verdict, freshness_reasons, latency, monotonic = freshness_verdict(collector)
     full_books = sum(1 for p in collector.ob_pushes if p["book"]["bids"] and p["book"]["asks"])
 
-    reconcile = None
-    if rest_start.get("book") is not None and collector.ob_pushes:
-        reconcile = {"first_push_vs_start_snapshot":
-                     compare_books(rest_start["book"], collector.ob_pushes[0]["book"])}
-    if rest_end.get("book") is not None and collector.ob_pushes:
-        reconcile = reconcile or {}
-        reconcile["last_push_vs_end_snapshot"] = compare_books(
-            rest_end["book"], collector.ob_pushes[-1]["book"])
+    reconcile = {
+        "status": "inconclusive",
+        "reason": "REST snapshots are outside an atomic WebSocket publication window; no synchronized comparison is claimed",
+    }
 
     recovery_status, recovery_reasons = recovery_verdict(collector)
 
@@ -440,9 +526,12 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
     if collector.ob_invalid or collector.ob_wrong_event or collector.ob_wrong_symbol:
         usable_reasons.append("invalid, unexpected-event, or wrong-symbol orderbook pushes were observed")
     if not collector.sequence_candidates:
-        usable_reasons.append("no exchange sequence: missed updates cannot be detected or recovered")
-    if verdict != "YES":
-        usable_reasons.append("freshness not verified")
+        usable_reasons.append("no exchange-level sequence field was observed")
+    if collector.offset_issues:
+        usable_reasons.append("Centrifugo offset/epoch continuity validation reported issues")
+    if not collector.offset_state.get(CHANNEL_ORDERBOOK, {}).get("continuity_verified"):
+        usable_reasons.append("Centrifugo orderbook stream continuity is not verified")
+    usable_reasons.append("event_time provenance is unverified; market-data freshness is not established")
     if not collector.subscribed.get(CHANNEL_ORDERBOOK):
         usable_reasons.append("orderbook subscription not confirmed")
     usable = "YES" if not usable_reasons else "NO"
@@ -488,6 +577,7 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "non_json_lines": collector.non_json_lines,
             "heartbeat_pings": collector.ping_count,
             "heartbeat_pongs_sent": collector.pong_sent,
+            "heartbeat_semantics": "Centrifugo protocol empty-object ping answered by empty-object pong; connection liveness only, not subscription health or market-data freshness",
             "max_heartbeat_gap_seconds": round(collector.max_heartbeat_gap, 3),
         },
         "messages": {
@@ -521,8 +611,10 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "event_time_non_decreasing": monotonic,
             "receive_minus_event_time_seconds": latency,
             "channel_offsets_seen": len(collector.pub_offsets),
-            "channel_offsets_note": "a Centrifugo channel offset, if present, is not an exchange "
-                                    "sequence and does not prove absolute freshness",
+            "channel_offsets_note": "Centrifugo offsets are positions in the observed channel stream, not exchange sequence numbers; continuity does not prove completeness from the matching engine",
+            "offset_contiguity_policy": "strict +1 continuity is checked conservatively based on the observed sample; this diagnostic has not established that exact increments are an official Bitpin guarantee",
+            "offset_state": collector.offset_state,
+            "offset_issues": collector.offset_issues,
             "exchange_sequence_candidates": collector.sequence_candidates,
             "exchange_sequence_present": len(collector.sequence_candidates) > 0,
         },
@@ -532,15 +624,24 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "positions_used": collector.recovery_positions or {},
             "requests_sent": collector.recovery_requested,
             "subscription_results": collector.recovery_results,
+            "recovered_publications": collector.recovery_publications,
             "subscription_history": collector.subscription_history,
             "last_channel_offsets": collector.last_offsets,
             "recovery_verified": recovery_status,
             "recovery_reasons_if_no": recovery_reasons,
+            "offset_issues": collector.offset_issues,
             "note": "recovered=true is the positive server acknowledgement; channel offsets are Centrifugo positions, not exchange sequence numbers."
         },
-        "freshness_verified": verdict,
+        "freshness_verified": "NOT_VERIFIED",
+        "event_time_checks": {
+            "format_order_latency_result": "CHECKED",
+            "event_time_non_decreasing": monotonic,
+            "receive_minus_event_time_seconds": latency,
+            "provenance": "UNVERIFIED",
+            "reasons": freshness_reasons,
+        },
         "freshness_reasons_if_no": freshness_reasons,
-        "freshness_scope": "websocket orderbook pushes only; REST snapshots carry no timestamp",
+        "freshness_scope": "event_time provenance is undocumented; heartbeat proves connection liveness only",
         "arbitrage_data_usable": usable,
         "arbitrage_data_usable_reasons_if_no": usable_reasons,
         "errors": collector.errors,
@@ -678,7 +779,7 @@ def main():
     print("SUBSCRIPTIONS:", report["websocket"]["subscriptions"])
     print("ORDERBOOK PUSHES:", report["messages"]["orderbook_pushes_valid"],
           "| MARKET PUSHES:", report["messages"]["market_pushes"])
-    print("FRESHNESS VERIFIED:", report["freshness_verified"], report["freshness_reasons_if_no"])
+    print("EVENT_TIME PROVENANCE:", report["freshness_verified"], report["freshness_reasons_if_no"])
     print("RECOVERY VERIFIED:", report["recovery_test"]["recovery_verified"],
           report["recovery_test"]["recovery_reasons_if_no"])
     print("ARBITRAGE DATA USABLE:", report["arbitrage_data_usable"],
