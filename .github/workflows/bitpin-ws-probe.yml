@@ -1,0 +1,39 @@
+
+name: Bitpin WebSocket Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install WebSocket dependency
+        run: pip install websocket-client==1.8.0
+
+      - name: Run public read-only WebSocket probe
+        run: python bitpin_ws_probe.py
+
+      - name: Upload diagnostic reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitpin-ws-probe
+          path: |
+            bitpin_ws_probe.json
+            bitpin_ws_probe.jsonl
+          if-no-files-found: warn
+          retention-days: 7
