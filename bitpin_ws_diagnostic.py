@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Bitpin public REST + WebSocket diagnostic (standalone, read-only).
+
+- Public market data only. GET for REST, public WebSocket subscriptions.
+- No API key, no token, no login, no trading, no wallet, no signing.
+- Channel names come from Bitpin's official SDK (github.com/bitpin-dev/bitpin-sdk):
+    spec/bitpin.yaml  ->  ws.channels: orderbook:{symbol}, market:{symbol}
+    docs/en/websocket.md: "Bitpin pushes only on change"; REST snapshot first, then WebSocket.
+    ws/parse.py: orderbook push = {asks, bids, symbol, event_time (ISO-8601), event: "market_data"}
+  The official docs site (docs.bitpin.ir) itself could not be read when this file was written.
+- Nothing is guessed: a field that is missing is reported as missing.
+
+Outputs (current directory):
+  bitpin_ws_diagnostic.json   summary report
+  bitpin_ws_diagnostic.jsonl  every raw REST body / WebSocket frame, unmodified, with receive time
+
+Dependency: websocket-client (only needed for the live run; the same package the earlier probe used).
+"""
+
+import json
+import statistics
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+REST_BASE = "https://api.bitpin.org"
+SYMBOL = "USDT_IRT"
+REST_ORDERBOOK_PATH = "/api/v1/mth/orderbook/%s/" % SYMBOL
+WS_URL = "wss://centrifugo.bitpin.org/connection/websocket"
+CHANNEL_ORDERBOOK = "orderbook:%s" % SYMBOL
+CHANNEL_MARKET = "market:%s" % SYMBOL
+CHANNELS = [CHANNEL_ORDERBOOK, CHANNEL_MARKET]
+
+TEST_SECONDS = 180
+REQUIRED_LEVELS = 5          # protocol v1.6 section 5: top five levels
+MAX_AGE_SECONDS = 30.0       # protocol v1.6 section 3: order-book age <= 30 s
+SKEW_TOLERANCE_SECONDS = 5.0  # protocol v1.6 section 3: receive-time delta <= 5 s
+SEQUENCE_KEYS = {"sequence", "seq", "sequence_id", "update_id", "nonce", "version"}
+
+REPORT_PATH = Path("bitpin_ws_diagnostic.json")
+LOG_PATH = Path("bitpin_ws_diagnostic.jsonl")
+
+
+# ----------------------------------------------------------------------------- helpers
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def iso(dt):
+    return dt.isoformat() if dt else None
+
+
+def parse_iso_utc(value):
+    """ISO-8601 -> aware UTC datetime, or None. Never guesses a missing value."""
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    # fromisoformat before 3.11 accepts 3 or 6 fractional digits only: trim/pad.
+    if "." in text:
+        head, rest = text.split(".", 1)
+        digits = ""
+        i = 0
+        while i < len(rest) and rest[i].isdigit():
+            digits += rest[i]
+            i += 1
+        tail = rest[i:]
+        digits = (digits + "000000")[:6]
+        text = head + "." + digits + tail
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None  # a time without a zone is not trusted
+    return dt.astimezone(timezone.utc)
+
+
+def to_decimal(value):
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+def parse_levels(raw_levels):
+    """[[price, amount], ...] -> list of (Decimal, Decimal) or None if malformed."""
+    if not isinstance(raw_levels, list):
+        return None
+    levels = []
+    for row in raw_levels:
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            return None
+        price, amount = to_decimal(row[0]), to_decimal(row[1])
+        if price is None or amount is None or price <= 0 or amount <= 0:
+            return None
+        levels.append((price, amount))
+    return levels
+
+
+def normalize_book(raw_bids, raw_asks):
+    """Return a dict with sorted levels (bids high->low, asks low->high), or None."""
+    bids, asks = parse_levels(raw_bids), parse_levels(raw_asks)
+    if bids is None or asks is None:
+        return None
+    return {
+        "bids": sorted(bids, key=lambda x: x[0], reverse=True),
+        "asks": sorted(asks, key=lambda x: x[0]),
+        "bids_arrived_sorted": bids == sorted(bids, key=lambda x: x[0], reverse=True),
+        "asks_arrived_sorted": asks == sorted(asks, key=lambda x: x[0]),
+    }
+
+
+def book_problems(book):
+    problems = []
+    if not book["bids"] or not book["asks"]:
+        problems.append("empty side")
+        return problems
+    if book["bids"][0][0] >= book["asks"][0][0]:
+        problems.append("crossed book")
+    if len(book["bids"]) < REQUIRED_LEVELS or len(book["asks"]) < REQUIRED_LEVELS:
+        problems.append("fewer than %d levels on a side" % REQUIRED_LEVELS)
+    return problems
+
+
+def compare_books(a, b, depth=REQUIRED_LEVELS):
+    """Compare the top `depth` levels of two normalized books."""
+    top_a_bids, top_b_bids = a["bids"][:depth], b["bids"][:depth]
+    top_a_asks, top_b_asks = a["asks"][:depth], b["asks"][:depth]
+    return {
+        "top_levels_identical": top_a_bids == top_b_bids and top_a_asks == top_b_asks,
+        "best_bid_a": str(a["bids"][0][0]) if a["bids"] else None,
+        "best_bid_b": str(b["bids"][0][0]) if b["bids"] else None,
+        "best_ask_a": str(a["asks"][0][0]) if a["asks"] else None,
+        "best_ask_b": str(b["asks"][0][0]) if b["asks"] else None,
+    }
+
+
+def split_frame(raw):
+    """Centrifugo's JSON protocol may put several JSON objects, one per line, in one frame."""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    return [line for line in raw.split("\n") if line.strip() != ""]
+
+
+def find_keys(obj, wanted, path=""):
+    """Return [(path, value)] for keys in `wanted`, searching nested dicts/lists. No guessing."""
+    found = []
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            here = path + "." + str(key) if path else str(key)
+            if str(key).lower() in wanted:
+                found.append((here, value))
+            found.extend(find_keys(value, wanted, here))
+    elif isinstance(obj, list):
+        for index, value in enumerate(obj[:50]):
+            found.extend(find_keys(value, wanted, "%s[%d]" % (path, index)))
+    return found
+
+
+# ----------------------------------------------------------------------------- collector
+
+class Collector:
+    """Receives raw frames, keeps statistics, never alters or invents data."""
+
+    def __init__(self, log):
+        self.log = log                       # log(record: dict)
+        self.frames = 0
+        self.non_json_lines = 0
+        self.ping_count = 0
+        self.pong_sent = 0
+        self.last_heartbeat_at = None
+        self.max_heartbeat_gap = 0.0
+        self.connect_ack = False
+        self.connect_info = {}
+        self.subscribed = {}                 # channel -> True / False
+        self.subscribe_errors = {}           # channel -> error object
+        self.subscribe_results = {}          # channel -> reply body
+        self.next_id = 3
+        self.errors = []
+        self.disconnects = []
+        self.ob_pushes = []                  # dicts: received_at, event_time, book, problems...
+        self.ob_invalid = 0
+        self.ob_wrong_event = 0
+        self.ob_wrong_symbol = 0
+        self.market_pushes = 0
+        self.market_events = {}
+        self.other_pushes = 0
+        self.pub_offsets = []                # Centrifugo channel offsets (not exchange sequence)
+        self.sequence_candidates = []
+        self.last_ob_push_at = None
+        self.max_ob_silence = 0.0
+        self.started_at = None
+        self.finished_at = None
+
+    # -- outgoing commands --------------------------------------------------
+    def connect_command(self):
+        return json.dumps({"id": 1, "connect": {"name": "crypto-arbitrage-research-diagnostic"}})
+
+    def subscribe_command(self, channel, command_id):
+        return json.dumps({"id": command_id, "subscribe": {"channel": channel}})
+
+    # -- incoming frames ----------------------------------------------------
+    def handle_frame(self, raw, received_at):
+        """Process one WebSocket frame. Returns a list of text frames to send back."""
+        self.frames += 1
+        raw_text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+        self.log({"source": "ws", "received_at_utc": iso(received_at), "raw_frame": raw_text})
+        replies = []
+        for line in split_frame(raw_text):
+            try:
+                payload = json.loads(line)
+            except (json.JSONDecodeError, TypeError):
+                self.non_json_lines += 1
+                continue
+            replies.extend(self._handle_payload(payload, received_at))
+        return replies
+
+    def _handle_payload(self, payload, received_at):
+        replies = []
+        if not isinstance(payload, dict):
+            return replies
+        if payload == {}:                    # Centrifugo ping -> answer with the same empty object
+            self.ping_count += 1
+            self.pong_sent += 1
+            if self.last_heartbeat_at is not None:
+                gap = (received_at - self.last_heartbeat_at).total_seconds()
+                self.max_heartbeat_gap = max(self.max_heartbeat_gap, gap)
+            self.last_heartbeat_at = received_at
+            replies.append("{}")
+            return replies
+        if "error" in payload and payload.get("id") is not None:
+            self._on_command_error(payload)
+            return replies
+        if payload.get("id") == 1 and "connect" in payload:
+            self.connect_ack = True
+            body = payload["connect"] if isinstance(payload["connect"], dict) else {}
+            self.connect_info = {k: body.get(k) for k in ("ping", "pong", "version", "expires")
+                                 if k in body}
+            for index, channel in enumerate(CHANNELS):
+                replies.append(self.subscribe_command(channel, 2 + index))
+            return replies
+        if "push" in payload and isinstance(payload["push"], dict):
+            self._on_push(payload["push"], received_at)
+            return replies
+        if payload.get("id") in (2, 3) and "subscribe" in payload:
+            channel = CHANNELS[payload["id"] - 2]
+            self.subscribed[channel] = True
+            self.subscribe_results[channel] = payload["subscribe"]
+            return replies
+        return replies
+
+    def _on_command_error(self, payload):
+        command_id = payload.get("id")
+        if command_id == 1:
+            self.errors.append({"stage": "connect", "detail": payload["error"]})
+        elif command_id in (2, 3):
+            channel = CHANNELS[command_id - 2]
+            self.subscribed[channel] = False
+            self.subscribe_errors[channel] = payload["error"]
+        else:
+            self.errors.append({"stage": "command_%s" % command_id, "detail": payload["error"]})
+
+    def _on_push(self, push, received_at):
+        channel = push.get("channel")
+        pub = push.get("pub")
+        data = pub.get("data") if isinstance(pub, dict) else None
+        if isinstance(pub, dict) and "offset" in pub:
+            self.pub_offsets.append(pub["offset"])
+        if channel == CHANNEL_ORDERBOOK:
+            self._on_orderbook(data, received_at)
+        elif channel == CHANNEL_MARKET:
+            self.market_pushes += 1
+            event = data.get("event") if isinstance(data, dict) else None
+            self.market_events[str(event)] = self.market_events.get(str(event), 0) + 1
+        else:
+            self.other_pushes += 1
+
+    def _on_orderbook(self, data, received_at):
+        if self.last_ob_push_at is not None:
+            self.max_ob_silence = max(self.max_ob_silence,
+                                      (received_at - self.last_ob_push_at).total_seconds())
+        self.last_ob_push_at = received_at
+        if not isinstance(data, dict):
+            self.ob_invalid += 1
+            return
+        if data.get("event") != "market_data":
+            self.ob_wrong_event += 1
+            return
+        if data.get("symbol") != SYMBOL:
+            self.ob_wrong_symbol += 1
+            return
+        for path, value in find_keys(data, SEQUENCE_KEYS):
+            if len(self.sequence_candidates) < 20:
+                self.sequence_candidates.append({"path": path, "value": value})
+        book = normalize_book(data.get("bids"), data.get("asks"))
+        if book is None:
+            self.ob_invalid += 1
+            return
+        event_time = parse_iso_utc(data.get("event_time"))
+        self.ob_pushes.append({
+            "received_at": received_at,
+            "event_time_raw": data.get("event_time"),
+            "event_time": event_time,
+            "book": book,
+            "symbol": data.get("symbol"),
+            "problems": book_problems(book),
+        })
+
+
+# ----------------------------------------------------------------------------- analysis
+
+def stats(values):
+    if not values:
+        return None
+    return {"min": min(values), "median": statistics.median(values), "max": max(values),
+            "count": len(values)}
+
+
+def freshness_verdict(collector):
+    reasons = []
+    pushes = collector.ob_pushes
+    if not pushes:
+        return "NO", ["no valid orderbook push was received"], None, None
+    with_time = [p for p in pushes if p["event_time"] is not None]
+    if len(with_time) < len(pushes):
+        reasons.append("%d of %d orderbook pushes have no parsable event_time"
+                       % (len(pushes) - len(with_time), len(pushes)))
+    latencies = [(p["received_at"] - p["event_time"]).total_seconds() for p in with_time]
+    times = [p["event_time"] for p in with_time]
+    monotonic = all(times[i] <= times[i + 1] for i in range(len(times) - 1))
+    if not monotonic:
+        reasons.append("event_time is not non-decreasing in arrival order")
+    if latencies:
+        if min(latencies) < -SKEW_TOLERANCE_SECONDS:
+            reasons.append("event_time is in the future by more than %.0f s (clock skew?)"
+                           % SKEW_TOLERANCE_SECONDS)
+        if max(latencies) > MAX_AGE_SECONDS:
+            reasons.append("a push arrived more than %.0f s after its event_time" % MAX_AGE_SECONDS)
+    if collector.last_ob_push_at is not None and collector.finished_at is not None:
+        final_age = (collector.finished_at - collector.last_ob_push_at).total_seconds()
+        if final_age > MAX_AGE_SECONDS:
+            reasons.append("last valid orderbook push was %.3f s old at test end" % final_age)
+    verdict = "YES" if not reasons else "NO"
+    return verdict, reasons, stats(latencies), monotonic
+
+
+def build_report(collector, rest_start, rest_end, started, finished, duration):
+    ob_total = len(collector.ob_pushes) + collector.ob_invalid
+    collector.finished_at = finished
+    verdict, freshness_reasons, latency, monotonic = freshness_verdict(collector)
+    full_books = sum(1 for p in collector.ob_pushes if p["book"]["bids"] and p["book"]["asks"])
+
+    reconcile = None
+    if rest_start.get("book") is not None and collector.ob_pushes:
+        reconcile = {"first_push_vs_start_snapshot":
+                     compare_books(rest_start["book"], collector.ob_pushes[0]["book"])}
+    if rest_end.get("book") is not None and collector.ob_pushes:
+        reconcile = reconcile or {}
+        reconcile["last_push_vs_end_snapshot"] = compare_books(
+            rest_end["book"], collector.ob_pushes[-1]["book"])
+
+    usable_reasons = []
+    if not collector.ob_pushes:
+        usable_reasons.append("no orderbook pushes received")
+    else:
+        if any(p["problems"] for p in collector.ob_pushes):
+            usable_reasons.append("some pushed books fail validity checks (see book_problems)")
+    if collector.ob_invalid or collector.ob_wrong_event or collector.ob_wrong_symbol:
+        usable_reasons.append("invalid, unexpected-event, or wrong-symbol orderbook pushes were observed")
+    if not collector.sequence_candidates:
+        usable_reasons.append("no exchange sequence: missed updates cannot be detected or recovered")
+    if verdict != "YES":
+        usable_reasons.append("freshness not verified")
+    if not collector.subscribed.get(CHANNEL_ORDERBOOK):
+        usable_reasons.append("orderbook subscription not confirmed")
+    usable = "YES" if not usable_reasons else "NO"
+
+    problem_counts = {}
+    for p in collector.ob_pushes:
+        for problem in p["problems"]:
+            problem_counts[problem] = problem_counts.get(problem, 0) + 1
+
+    report = {
+        "tool": "bitpin_ws_diagnostic.py",
+        "mode": "public_read_only",
+        "trading_enabled": False,
+        "api_key_used": False,
+        "symbol": SYMBOL,
+        "rest_url": REST_BASE + REST_ORDERBOOK_PATH,
+        "ws_url": WS_URL,
+        "channels_tested": CHANNELS,
+        "documentation_basis": {
+            "source": "official Bitpin SDK repository (bitpin-dev/bitpin-sdk): spec/bitpin.yaml, "
+                      "docs/en/websocket.md, python ws/parse.py and tests",
+            "docs_bitpin_ir_read": False,
+            "note": "channel names and event_time field come from the SDK; they are not "
+                    "confirmed by a guarantee about freshness or sequencing",
+        },
+        "started_at_utc": iso(started),
+        "finished_at_utc": iso(finished),
+        "duration_seconds_requested": duration,
+        "rest_snapshot": {
+            "start": {k: v for k, v in rest_start.items() if k != "book"},
+            "end": {k: v for k, v in rest_end.items() if k != "book"},
+            "has_exchange_timestamp": False,
+            "note": "REST orderbook body has asks/bids only; no timestamp was found in it",
+        },
+        "websocket": {
+            "connected": collector.connect_ack,
+            "connect_info": collector.connect_info,
+            "subscriptions": {c: collector.subscribed.get(c, False) for c in CHANNELS},
+            "subscription_errors": collector.subscribe_errors,
+            "subscription_results": collector.subscribe_results,
+            "disconnects": collector.disconnects,
+            "frames": collector.frames,
+            "non_json_lines": collector.non_json_lines,
+            "heartbeat_pings": collector.ping_count,
+            "heartbeat_pongs_sent": collector.pong_sent,
+            "max_heartbeat_gap_seconds": round(collector.max_heartbeat_gap, 3),
+        },
+        "messages": {
+            "orderbook_pushes_valid": len(collector.ob_pushes),
+            "orderbook_pushes_invalid": collector.ob_invalid,
+            "orderbook_pushes_unexpected_event_name": collector.ob_wrong_event,
+            "orderbook_pushes_wrong_symbol": collector.ob_wrong_symbol,
+            "market_pushes": collector.market_pushes,
+            "market_events": collector.market_events,
+            "other_channel_pushes": collector.other_pushes,
+            "max_orderbook_silence_seconds": round(collector.max_ob_silence, 3),
+        },
+        "interpretation": {
+            "pushes_carry_full_book": (full_books == len(collector.ob_pushes)
+                                       and len(collector.ob_pushes) > 0),
+            "pushes_with_both_sides": full_books,
+            "orderbook_pushes_total": ob_total,
+            "bids_arrived_sorted_all": all(p["book"]["bids_arrived_sorted"]
+                                           for p in collector.ob_pushes) if collector.ob_pushes else None,
+            "asks_arrived_sorted_all": all(p["book"]["asks_arrived_sorted"]
+                                           for p in collector.ob_pushes) if collector.ob_pushes else None,
+            "book_problems": problem_counts,
+            "rest_vs_websocket": reconcile,
+            "note": "each push is compared as a whole book; no incremental-delta format was "
+                    "observed or assumed",
+        },
+        "timestamps_and_sequence": {
+            "exchange_time_field": "event_time (ISO-8601, from the SDK parser)",
+            "pushes_with_parsable_event_time": sum(1 for p in collector.ob_pushes
+                                                    if p["event_time"] is not None),
+            "event_time_non_decreasing": monotonic,
+            "receive_minus_event_time_seconds": latency,
+            "channel_offsets_seen": len(collector.pub_offsets),
+            "channel_offsets_note": "a Centrifugo channel offset, if present, is not an exchange "
+                                    "sequence and does not prove absolute freshness",
+            "exchange_sequence_candidates": collector.sequence_candidates,
+            "exchange_sequence_present": len(collector.sequence_candidates) > 0,
+        },
+        "freshness_verified": verdict,
+        "freshness_reasons_if_no": freshness_reasons,
+        "freshness_scope": "websocket orderbook pushes only; REST snapshots carry no timestamp",
+        "arbitrage_data_usable": usable,
+        "arbitrage_data_usable_reasons_if_no": usable_reasons,
+        "errors": collector.errors,
+    }
+    return report
+
+
+# ----------------------------------------------------------------------------- I/O
+
+def fetch_rest_snapshot(url, log, now_fn=utc_now, opener=urllib.request.urlopen):
+    """One GET. Stores the raw body unmodified. Returns a summary dict (+ 'book')."""
+    summary = {"ok": False, "http_status": None, "received_at_utc": None, "error": None,
+               "bids": None, "asks": None, "book": None, "problems": None}
+    request = urllib.request.Request(url, headers={"User-Agent": "crypto-arbitrage-research/diag",
+                                                   "Accept": "application/json"}, method="GET")
+    try:
+        with opener(request, timeout=15) as response:
+            body = response.read().decode("utf-8", errors="replace")
+            summary["http_status"] = getattr(response, "status", None)
+    except Exception as exc:  # network / HTTP errors are reported, never hidden
+        summary["error"] = "%s: %s" % (type(exc).__name__, exc)
+        summary["received_at_utc"] = iso(now_fn())
+        log({"source": "rest", "received_at_utc": summary["received_at_utc"],
+             "error": summary["error"]})
+        return summary
+    received = now_fn()
+    summary["received_at_utc"] = iso(received)
+    log({"source": "rest", "received_at_utc": iso(received), "http_status": summary["http_status"],
+         "raw_body": body})
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError as exc:
+        summary["error"] = "invalid JSON: %s" % exc
+        return summary
+    book = normalize_book(data.get("bids") if isinstance(data, dict) else None,
+                          data.get("asks") if isinstance(data, dict) else None)
+    if book is None:
+        summary["error"] = "unexpected orderbook structure"
+        return summary
+    summary.update({"ok": True, "bids": len(book["bids"]), "asks": len(book["asks"]),
+                    "book": book, "problems": book_problems(book),
+                    "top_bid": str(book["bids"][0][0]) if book["bids"] else None,
+                    "top_ask": str(book["asks"][0][0]) if book["asks"] else None})
+    return summary
+
+
+def run_websocket(connect_fn, collector, duration, now_fn=utc_now, mono_fn=time.monotonic):
+    """Connect, speak the Centrifugo JSON protocol, collect frames for `duration` seconds."""
+    deadline = mono_fn() + duration
+    try:
+        conn = connect_fn()
+    except Exception as exc:
+        collector.errors.append({"stage": "ws_connect", "detail": "%s: %s" % (type(exc).__name__, exc)})
+        collector.disconnects.append({"at_utc": iso(now_fn()), "reason": "connect failed"})
+        return
+    try:
+        first = collector.connect_command()
+        conn.send(first)
+        collector.log({"source": "ws_sent", "sent_at_utc": iso(now_fn()), "raw_frame": first})
+        while mono_fn() < deadline:
+            try:
+                raw = conn.recv()
+            except TimeoutError:
+                continue
+            except Exception as exc:
+                name = type(exc).__name__
+                if name == "WebSocketTimeoutException":
+                    continue
+                collector.disconnects.append({"at_utc": iso(now_fn()),
+                                              "reason": "%s: %s" % (name, exc)})
+                break
+            if raw is None or raw == "":
+                collector.disconnects.append({"at_utc": iso(now_fn()), "reason": "empty frame / closed"})
+                break
+            for reply in collector.handle_frame(raw, now_fn()):
+                conn.send(reply)
+                collector.log({"source": "ws_sent", "sent_at_utc": iso(now_fn()), "raw_frame": reply})
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def live_connect():
+    import websocket  # websocket-client
+    return websocket.create_connection(WS_URL, timeout=1.0)
+
+
+def main():
+    started = utc_now()
+    log_file = LOG_PATH.open("w", encoding="utf-8")
+
+    def log(record):
+        log_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        log_file.flush()
+
+    print("BITPIN PUBLIC REST + WEBSOCKET DIAGNOSTIC")
+    print("MODE: READ ONLY | TRADING: DISABLED | API KEY: NOT USED")
+    print("TIME UTC:", iso(started))
+
+    rest_url = REST_BASE + REST_ORDERBOOK_PATH
+    rest_start = fetch_rest_snapshot(rest_url, log)
+    print("REST SNAPSHOT (start):", "OK" if rest_start["ok"] else "FAILED", rest_start.get("error"))
+
+    collector = Collector(log)
+    run_websocket(live_connect, collector, TEST_SECONDS)
+
+    rest_end = fetch_rest_snapshot(rest_url, log)
+    print("REST SNAPSHOT (end):", "OK" if rest_end["ok"] else "FAILED", rest_end.get("error"))
+
+    finished = utc_now()
+    report = build_report(collector, rest_start, rest_end, started, finished, TEST_SECONDS)
+    REPORT_PATH.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    log_file.close()
+
+    print("WEBSOCKET CONNECTED:", report["websocket"]["connected"])
+    print("SUBSCRIPTIONS:", report["websocket"]["subscriptions"])
+    print("ORDERBOOK PUSHES:", report["messages"]["orderbook_pushes_valid"],
+          "| MARKET PUSHES:", report["messages"]["market_pushes"])
+    print("FRESHNESS VERIFIED:", report["freshness_verified"], report["freshness_reasons_if_no"])
+    print("ARBITRAGE DATA USABLE:", report["arbitrage_data_usable"],
+          report["arbitrage_data_usable_reasons_if_no"])
+    print("REPORT SAVED:", REPORT_PATH, "|", LOG_PATH)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
