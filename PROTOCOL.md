@@ -1,5 +1,5 @@
 
-# Crypto Arbitrage Research — Protocol v1.5
+# Crypto Arbitrage Research — Protocol v1.6
 
 ## 1. Scope
 
@@ -110,13 +110,14 @@
 
 - USD/IRT conversion is based on the median Nobitex USDT/IRT mid-price during the first 24 hours of the 48-hour pilot.
 - The pilot start and end timestamps must be recorded in UTC.
-- The resulting conversion rate is fixed at protocol lock.
+- The conversion rate must be calculated only after the first 24-hour pilot period has been completed.
+- The calculated conversion rate must then be fixed and recorded as the locked conversion rate before the main 30-day research period begins.
 - The fixed conversion rate is used only for initial balance normalization and capacity reporting.
 - The fixed conversion rate must not be used to calculate realized toman profit during the main research period.
 - Realized toman profit must be calculated from actual simulated IRT cash flows and actual market prices at the relevant execution and valuation times.
 - USDT balances used in portfolio valuation must be converted using contemporaneous market prices, not the fixed pilot conversion rate.
 - Rial and toman units must be verified and consistently recorded.
-- Conversion assumptions and the fixed rate must be included in the final report.
+- Conversion assumptions, the pilot measurement period, and the fixed conversion rate must be included in the final report.
 
 ## 9. Statistical methodology
 
@@ -198,7 +199,7 @@ If any required acceptance criterion fails, the experiment does not pass.
 - The 48-hour pilot is used to assess technical reliability and data quality.
 - Interim pilot reports are technical only and must not be used to claim profitability.
 - After the pilot, the main 30-day experiment may begin only if technical requirements are satisfied.
-- The final analysis must use the locked protocol and locked analysis code.
+- The final report must use the locked protocol and locked analysis code.
 - Any change to the protocol, sampling rules, fee assumptions, exchange selection, portfolio rules, or statistical methodology requires explicit user approval.
 - Every approved change requires a new protocol version before subsequent data collection.
 - No silent changes to the protocol or analysis code are permitted.
