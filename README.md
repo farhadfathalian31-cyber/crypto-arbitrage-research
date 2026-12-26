@@ -3,7 +3,7 @@
 Independent research project for testing cryptocurrency arbitrage opportunities.
 
 ## Scope
-- Nobitex and Wallex only.
+- Nobitex and Bitpin only.
 - Public market data only.
 - Read-only requests only.
 - No real trading or order placement.
@@ -13,4 +13,4 @@ Independent research project for testing cryptocurrency arbitrage opportunities.
 ## Research Mode
 H1: USDT/IRT arbitrage research.
 
-All experiments must follow the approved protocol v1.3.
+All experiments must follow the approved protocol v1.6.
