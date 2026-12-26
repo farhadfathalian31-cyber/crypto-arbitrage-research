@@ -22,6 +22,7 @@ Dependency: websocket-client (only needed for the live run; the same package the
 import json
 import statistics
 import sys
+import threading
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -36,12 +37,15 @@ CHANNEL_ORDERBOOK = "orderbook:%s" % SYMBOL
 CHANNEL_MARKET = "market:%s" % SYMBOL
 CHANNELS = [CHANNEL_ORDERBOOK, CHANNEL_MARKET]
 
+# Defaults retain a short diagnostic run. CLI options can extend capture duration;
+# the workflow runner must allow the requested runtime.
 TEST_SECONDS = 180
 RECOVERY_GAP_SECONDS = 5
 RECOVERY_TEST_SECONDS = 60
 REQUIRED_LEVELS = 5          # protocol v1.6 section 5: top five levels
 MAX_AGE_SECONDS = 30.0       # protocol v1.6 section 3: order-book age <= 30 s
-SKEW_TOLERANCE_SECONDS = 5.0  # protocol v1.6 section 3: receive-time delta <= 5 s
+SKEW_TOLERANCE_SECONDS = 5.0  # protocol v1.6 section 3: event-time clock-skew guard
+REST_WS_MAX_RECEIVE_SKEW_SECONDS = 2.0  # local receive-time comparison window; not exchange-time proof
 SEQUENCE_KEYS = {"sequence", "seq", "sequence_id", "update_id", "nonce", "version"}
 
 REPORT_PATH = Path("bitpin_ws_diagnostic.json")
@@ -200,6 +204,7 @@ class Collector:
         self.next_id = 3
         self.errors = []
         self.disconnects = []
+        self.reconnect_attempts = 0
         self.ob_pushes = []                  # dicts: received_at, event_time, book, problems...
         self.ob_invalid = 0
         self.ob_wrong_event = 0
@@ -208,11 +213,28 @@ class Collector:
         self.market_events = {}
         self.other_pushes = 0
         self.pub_offsets = []                # Centrifugo channel offsets (not exchange sequence)
+        self.seen_publication_ids = set()    # local exactly-once guard per channel/epoch/offset
+        self.duplicate_publications = 0
+        self.publications_without_offset = 0
         self.sequence_candidates = []
         self.last_ob_push_at = None
         self.max_ob_silence = 0.0
         self.started_at = None
         self.finished_at = None
+        self._book_lock = threading.RLock()
+        self.first_orderbook_event = threading.Event()
+        self.orderbook_publication_count = 0
+        self.rest_ws_comparison = None
+
+    def snapshot_orderbook_state(self):
+        """Take a consistent local snapshot for REST-vs-WebSocket reconciliation."""
+        with self._book_lock:
+            latest = dict(self.ob_pushes[-1]) if self.ob_pushes else None
+            return {
+                "publication_count": self.orderbook_publication_count,
+                "latest_valid_push": latest,
+                "subscribed": bool(self.subscribed.get(CHANNEL_ORDERBOOK)),
+            }
 
     # -- outgoing commands --------------------------------------------------
     def connect_command(self):
@@ -413,9 +435,22 @@ class Collector:
         if isinstance(pub, dict) and "offset" in pub:
             self.pub_offsets.append(pub["offset"])
         if channel in CHANNELS:
+            if not isinstance(pub, dict) or "offset" not in pub:
+                self.publications_without_offset += 1
+            else:
+                state = self.offset_state.get(channel, {})
+                epoch = pub.get("epoch", state.get("epoch", "unknown"))
+                offset = pub.get("offset")
+                identity = (channel, str(epoch), json.dumps(offset, sort_keys=True))
+                if identity in self.seen_publication_ids:
+                    self.duplicate_publications += 1
+                    return  # raw frame remains logged; duplicate is not processed twice
+                self.seen_publication_ids.add(identity)
             self._check_publication_offset(channel, pub)
         if channel == CHANNEL_ORDERBOOK:
-            self._on_orderbook(data, received_at)
+            with self._book_lock:
+                self.orderbook_publication_count += 1
+                self._on_orderbook(data, received_at)
         elif channel == CHANNEL_MARKET:
             self.market_pushes += 1
             event = data.get("event") if isinstance(data, dict) else None
@@ -453,6 +488,72 @@ class Collector:
             "symbol": data.get("symbol"),
             "problems": book_problems(book),
         })
+        self.first_orderbook_event.set()
+
+
+def perform_rest_ws_comparison(collector, fetch_fn,
+                               max_receive_skew=REST_WS_MAX_RECEIVE_SKEW_SECONDS):
+    """Compare one REST response with the unchanged latest WS book around its request window.
+
+    Any orderbook publication during the REST request makes the comparison inconclusive.
+    Local receive times are not exchange snapshot timestamps.
+    """
+    before = collector.snapshot_orderbook_state()
+    rest = fetch_fn()
+    after = collector.snapshot_orderbook_state()
+    result = {
+        "status": "inconclusive",
+        "reason": None,
+        "max_local_receive_skew_seconds": max_receive_skew,
+        "rest_request_started_at_utc": rest.get("request_started_at_utc"),
+        "rest_received_at_utc": rest.get("received_at_utc"),
+        "websocket_publication_count_before": before["publication_count"],
+        "websocket_publication_count_after": after["publication_count"],
+        "websocket_publications_during_rest_request": (
+            after["publication_count"] - before["publication_count"]),
+        "websocket_received_at_utc": None,
+        "comparison_depth": REQUIRED_LEVELS,
+        "rest_level_counts": {"bids": rest.get("bids"), "asks": rest.get("asks")},
+        "websocket_level_counts": None,
+        "comparison": None,
+        "synchronization_limit": (
+            "REST server snapshot time is unavailable; this is a bounded local receive-time "
+            "comparison, not an atomic exchange-time comparison"),
+    }
+    if not rest.get("ok") or rest.get("book") is None:
+        result["reason"] = "REST request or orderbook validation failed"
+        return result
+    if not before["subscribed"] or not after["subscribed"]:
+        result["reason"] = "WebSocket orderbook subscription was not confirmed throughout comparison"
+        return result
+    if after["publication_count"] != before["publication_count"]:
+        result["reason"] = "an orderbook publication arrived during the REST request window"
+        return result
+    latest = after["latest_valid_push"]
+    if latest is None:
+        result["reason"] = "no valid WebSocket orderbook snapshot was available"
+        return result
+    result["websocket_received_at_utc"] = iso(latest["received_at"])
+    result["websocket_level_counts"] = {
+        "bids": len(latest["book"]["bids"]), "asks": len(latest["book"]["asks"])}
+    if rest.get("problems") or latest.get("problems"):
+        result["reason"] = "REST or WebSocket orderbook failed structural validity checks"
+        result["rest_book_problems"] = rest.get("problems") or []
+        result["websocket_book_problems"] = latest.get("problems") or []
+        return result
+    rest_received = parse_iso_utc(rest.get("received_at_utc"))
+    if rest_received is None:
+        result["reason"] = "REST local receive timestamp is missing or invalid"
+        return result
+    skew = abs((rest_received - latest["received_at"]).total_seconds())
+    result["local_receive_time_delta_seconds"] = round(skew, 6)
+    if skew > max_receive_skew:
+        result["reason"] = "REST and latest WebSocket receive times exceed the comparison window"
+        return result
+    result["comparison"] = compare_books(rest["book"], latest["book"], REQUIRED_LEVELS)
+    result["status"] = "match" if result["comparison"]["top_levels_identical"] else "different"
+    result["reason"] = "top five bid and ask levels compared within the bounded local receive-time window"
+    return result
 
 
 # ----------------------------------------------------------------------------- analysis
@@ -507,12 +608,17 @@ def recovery_verdict(collector):
 def build_report(collector, rest_start, rest_end, started, finished, duration):
     ob_total = len(collector.ob_pushes) + collector.ob_invalid
     collector.finished_at = finished
+    # Include the trailing silent tail, not only gaps between two publications.
+    if collector.last_ob_push_at is not None:
+        collector.max_ob_silence = max(
+            collector.max_ob_silence,
+            (finished - collector.last_ob_push_at).total_seconds())
     verdict, freshness_reasons, latency, monotonic = freshness_verdict(collector)
     full_books = sum(1 for p in collector.ob_pushes if p["book"]["bids"] and p["book"]["asks"])
 
-    reconcile = {
+    reconcile = collector.rest_ws_comparison or {
         "status": "inconclusive",
-        "reason": "REST snapshots are outside an atomic WebSocket publication window; no synchronized comparison is claimed",
+        "reason": "no in-session REST/WebSocket comparison was completed",
     }
 
     recovery_status, recovery_reasons = recovery_verdict(collector)
@@ -568,6 +674,8 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
         },
         "websocket": {
             "connected": collector.connect_ack,
+            "transport_reconnect_attempts": collector.reconnect_attempts,
+            "disconnect_events": collector.disconnects,
             "connect_info": collector.connect_info,
             "subscriptions": {c: collector.subscribed.get(c, False) for c in CHANNELS},
             "subscription_errors": collector.subscribe_errors,
@@ -589,6 +697,10 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "market_events": collector.market_events,
             "other_channel_pushes": collector.other_pushes,
             "max_orderbook_silence_seconds": round(collector.max_ob_silence, 3),
+            "silent_gap_over_protocol_threshold": collector.max_ob_silence > MAX_AGE_SECONDS,
+            "silence_threshold_seconds": MAX_AGE_SECONDS,
+            "duplicate_publications_suppressed": collector.duplicate_publications,
+            "publications_without_offset": collector.publications_without_offset,
         },
         "interpretation": {
             "pushes_carry_full_book": (full_books == len(collector.ob_pushes)
@@ -611,6 +723,9 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "event_time_non_decreasing": monotonic,
             "receive_minus_event_time_seconds": latency,
             "channel_offsets_seen": len(collector.pub_offsets),
+            "duplicate_publications_suppressed": collector.duplicate_publications,
+            "publications_without_offset": collector.publications_without_offset,
+            "exactly_once_scope": "local duplicate suppression by channel/epoch/offset; does not prove upstream exactly-once delivery",
             "channel_offsets_note": "Centrifugo offsets are positions in the observed channel stream, not exchange sequence numbers; continuity does not prove completeness from the matching engine",
             "offset_contiguity_policy": "strict +1 continuity is checked conservatively based on the observed sample; this diagnostic has not established that exact increments are an official Bitpin guarantee",
             "offset_state": collector.offset_state,
@@ -653,8 +768,12 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
 
 def fetch_rest_snapshot(url, log, now_fn=utc_now, opener=urllib.request.urlopen):
     """One GET. Stores the raw body unmodified. Returns a summary dict (+ 'book')."""
-    summary = {"ok": False, "http_status": None, "received_at_utc": None, "error": None,
-               "bids": None, "asks": None, "book": None, "problems": None}
+    summary = {"ok": False, "http_status": None, "request_started_at_utc": None,
+               "received_at_utc": None, "error": None, "bids": None, "asks": None,
+               "book": None, "problems": None}
+    request_started = now_fn()
+    request_started_monotonic = time.monotonic()
+    summary["request_started_at_utc"] = iso(request_started)
     request = urllib.request.Request(url, headers={"User-Agent": "crypto-arbitrage-research/diag",
                                                    "Accept": "application/json"}, method="GET")
     try:
@@ -664,13 +783,19 @@ def fetch_rest_snapshot(url, log, now_fn=utc_now, opener=urllib.request.urlopen)
     except Exception as exc:  # network / HTTP errors are reported, never hidden
         summary["error"] = "%s: %s" % (type(exc).__name__, exc)
         summary["received_at_utc"] = iso(now_fn())
-        log({"source": "rest", "received_at_utc": summary["received_at_utc"],
+        summary["request_duration_seconds"] = round(time.monotonic() - request_started_monotonic, 6)
+        log({"source": "rest", "request_started_at_utc": summary["request_started_at_utc"],
+             "received_at_utc": summary["received_at_utc"],
+             "request_duration_seconds": summary["request_duration_seconds"],
              "error": summary["error"]})
         return summary
     received = now_fn()
     summary["received_at_utc"] = iso(received)
-    log({"source": "rest", "received_at_utc": iso(received), "http_status": summary["http_status"],
-         "raw_body": body})
+    summary["request_duration_seconds"] = round(time.monotonic() - request_started_monotonic, 6)
+    log({"source": "rest", "request_started_at_utc": summary["request_started_at_utc"],
+         "received_at_utc": iso(received),
+         "request_duration_seconds": summary["request_duration_seconds"],
+         "http_status": summary["http_status"], "raw_body": body})
     try:
         data = json.loads(body)
     except json.JSONDecodeError as exc:
@@ -726,6 +851,36 @@ def run_websocket(connect_fn, collector, duration, now_fn=utc_now, mono_fn=time.
             pass
 
 
+def run_websocket_resilient(connect_fn, collector, duration, retry_delay=3.0,
+                            now_fn=utc_now, mono_fn=time.monotonic, sleep_fn=time.sleep):
+    """Keep a bounded capture window alive across unexpected disconnects.
+
+    Reconnects are transport retries only. They do not claim recovered continuity;
+    only the separate explicit recovery handshake can establish that.
+    """
+    deadline = mono_fn() + duration
+    attempts = 0
+    while mono_fn() < deadline:
+        remaining = max(0.0, deadline - mono_fn())
+        if remaining <= 0:
+            break
+        attempts += 1
+        before = len(collector.disconnects)
+        run_websocket(connect_fn, collector, remaining, now_fn=now_fn, mono_fn=mono_fn)
+        # run_websocket returns at deadline only on a clean timeout loop; a
+        # disconnect/error is recorded and triggers a delayed reconnect.
+        if mono_fn() >= deadline:
+            break
+        if len(collector.disconnects) == before:
+            break
+        collector.reconnect_attempts += 1
+        collector.log({"source": "ws_reconnect", "attempt": attempts,
+                       "at_utc": iso(now_fn()), "retry_delay_seconds": retry_delay,
+                       "note": "transport reconnect; continuity requires a separate recovery check"})
+        sleep_fn(min(retry_delay, max(0.0, deadline - mono_fn())))
+    return attempts
+
+
 def run_websocket_with_recovery(connect_fn, collector, initial_duration, recovery_duration,
                                 disconnect_gap=RECOVERY_GAP_SECONDS, now_fn=utc_now,
                                 mono_fn=time.monotonic, sleep_fn=time.sleep):
@@ -749,12 +904,31 @@ def live_connect():
 
 
 def main():
+    import argparse
+    global TEST_SECONDS, RECOVERY_GAP_SECONDS, RECOVERY_TEST_SECONDS
+    parser = argparse.ArgumentParser(description="Bitpin public read-only REST/WebSocket diagnostic")
+    parser.add_argument("--capture-seconds", type=int, default=TEST_SECONDS,
+                        help="initial WebSocket capture duration (use 172800 for 48 hours)")
+    parser.add_argument("--recovery-seconds", type=int, default=RECOVERY_TEST_SECONDS,
+                        help="duration of the post-disconnect recovery session")
+    parser.add_argument("--recovery-gap-seconds", type=int, default=RECOVERY_GAP_SECONDS,
+                        help="intentional disconnect interval")
+    args = parser.parse_args()
+    if args.capture_seconds < 30 or args.recovery_seconds < 10 or args.recovery_gap_seconds < 1:
+        parser.error("capture >=30s, recovery >=10s, and recovery gap >=1s are required")
+    TEST_SECONDS = args.capture_seconds
+    RECOVERY_TEST_SECONDS = args.recovery_seconds
+    RECOVERY_GAP_SECONDS = args.recovery_gap_seconds
     started = utc_now()
     log_file = LOG_PATH.open("w", encoding="utf-8")
 
+    log_lock = threading.Lock()
+
     def log(record):
-        log_file.write(json.dumps(record, ensure_ascii=False) + "\n")
-        log_file.flush()
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        with log_lock:
+            log_file.write(line)
+            log_file.flush()
 
     print("BITPIN PUBLIC REST + WEBSOCKET DIAGNOSTIC")
     print("MODE: READ ONLY | TRADING: DISABLED | API KEY: NOT USED")
@@ -765,7 +939,42 @@ def main():
     print("REST SNAPSHOT (start):", "OK" if rest_start["ok"] else "FAILED", rest_start.get("error"))
 
     collector = Collector(log)
-    run_websocket_with_recovery(live_connect, collector, TEST_SECONDS, RECOVERY_TEST_SECONDS)
+    initial_ws_finished = threading.Event()
+
+    def synchronized_rest_probe():
+        while not collector.first_orderbook_event.wait(0.1):
+            if initial_ws_finished.is_set():
+                collector.rest_ws_comparison = {
+                    "status": "inconclusive",
+                    "reason": "no valid WebSocket orderbook publication arrived during the initial session",
+                }
+                return
+        collector.rest_ws_comparison = perform_rest_ws_comparison(
+            collector, lambda: fetch_rest_snapshot(rest_url, log))
+
+    # REST runs on a separate thread so its HTTP wait never blocks WebSocket receive.
+    probe_thread = threading.Thread(target=synchronized_rest_probe,
+                                    name="bitpin-rest-ws-reconcile", daemon=True)
+    probe_thread.start()
+    reconnect_attempts = run_websocket_resilient(live_connect, collector, TEST_SECONDS)
+    initial_ws_finished.set()
+    probe_thread.join(timeout=17.0)  # REST timeout is 15s; leave a small scheduling margin.
+    if probe_thread.is_alive():
+        collector.rest_ws_comparison = {
+            "status": "inconclusive",
+            "reason": "synchronized REST comparison did not finish within its bounded wait",
+        }
+    # Continue with the already-approved deliberate disconnect/recovery phase.
+    positions = collector.positions_for_recovery()
+    collector.recovery_positions = positions
+    collector.recovery_mode = True
+    for channel in CHANNELS:
+        collector.subscribed[channel] = False
+    collector.log({"source": "recovery_test", "event": "intentional_disconnect_complete",
+                   "at_utc": iso(utc_now()), "disconnect_gap_seconds": RECOVERY_GAP_SECONDS,
+                   "positions": positions})
+    time.sleep(RECOVERY_GAP_SECONDS)
+    run_websocket(live_connect, collector, RECOVERY_TEST_SECONDS)
 
     rest_end = fetch_rest_snapshot(rest_url, log)
     print("REST SNAPSHOT (end):", "OK" if rest_end["ok"] else "FAILED", rest_end.get("error"))
@@ -779,7 +988,13 @@ def main():
     print("SUBSCRIPTIONS:", report["websocket"]["subscriptions"])
     print("ORDERBOOK PUSHES:", report["messages"]["orderbook_pushes_valid"],
           "| MARKET PUSHES:", report["messages"]["market_pushes"])
+    print("DUPLICATES SUPPRESSED:", report["messages"]["duplicate_publications_suppressed"])
+    print("TRANSPORT RECONNECT ATTEMPTS:", report["websocket"]["transport_reconnect_attempts"])
+    print("MAX ORDERBOOK SILENCE (s):", report["messages"]["max_orderbook_silence_seconds"],
+          "| OVER 30s:", report["messages"]["silent_gap_over_protocol_threshold"])
     print("EVENT_TIME PROVENANCE:", report["freshness_verified"], report["freshness_reasons_if_no"])
+    print("REST/WEBSOCKET COMPARISON:", report["interpretation"]["rest_vs_websocket"].get("status"),
+          report["interpretation"]["rest_vs_websocket"].get("reason"))
     print("RECOVERY VERIFIED:", report["recovery_test"]["recovery_verified"],
           report["recovery_test"]["recovery_reasons_if_no"])
     print("ARBITRAGE DATA USABLE:", report["arbitrage_data_usable"],
