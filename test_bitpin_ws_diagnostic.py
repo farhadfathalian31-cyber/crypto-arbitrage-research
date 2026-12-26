@@ -451,6 +451,103 @@ class Runner(unittest.TestCase):
         self.assertEqual(sorted(set(kinds)), ["connect", "pong", "subscribe"])
 
 
+
+class Recovery(unittest.TestCase):
+    def test_subscribe_command_includes_exact_recovery_position(self):
+        c, _ = make_collector()
+        cmd = json.loads(c.subscribe_command(d.CHANNEL_ORDERBOOK, 2,
+                                             {"epoch": "epoch-abc", "offset": 123}))
+        self.assertEqual(cmd["subscribe"], {"channel": d.CHANNEL_ORDERBOOK, "recover": True,
+                                             "epoch": "epoch-abc", "offset": 123})
+
+    def test_initial_ack_and_push_offset_form_recovery_position(self):
+        c, _ = make_collector()
+        c.handle_frame(json.dumps({"id": 1, "connect": {}}), T0)
+        c.handle_frame(json.dumps({"id": 2, "subscribe": {"recoverable": True,
+                                                               "epoch": "epoch-1", "offset": 10}}), T0)
+        c.handle_frame(json.dumps({"id": 3, "subscribe": {"recoverable": True,
+                                                               "epoch": "epoch-2", "offset": 20}}), T0)
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data(), offset=15), T0 + timedelta(seconds=1))
+        self.assertEqual(c.positions_for_recovery(), {
+            d.CHANNEL_ORDERBOOK: {"epoch": "epoch-1", "offset": 15},
+            d.CHANNEL_MARKET: {"epoch": "epoch-2", "offset": 20}})
+
+    def test_no_fabricated_position_if_epoch_or_offset_missing(self):
+        c, _ = make_collector()
+        c.initial_subscription_results[d.CHANNEL_ORDERBOOK] = {"recoverable": True, "offset": 10}
+        self.assertEqual(c.positions_for_recovery(), {})
+
+    def test_recovery_ack_is_positive_only_when_server_says_true(self):
+        c, _ = make_collector()
+        c.recovery_positions = {d.CHANNEL_ORDERBOOK: {"epoch": "e", "offset": 10}}
+        c.recovery_requested[d.CHANNEL_ORDERBOOK] = True
+        c.recovery_results[d.CHANNEL_ORDERBOOK] = {"recovered": True, "recoverable": True}
+        self.assertEqual(d.recovery_verdict(c), ("YES", []))
+        c.recovery_results[d.CHANNEL_ORDERBOOK] = {"recovered": False}
+        status, reasons = d.recovery_verdict(c)
+        self.assertEqual(status, "NO")
+        self.assertTrue(reasons)
+
+    def test_recovery_ack_missing_recovered_field_is_not_success(self):
+        c, _ = make_collector()
+        c.recovery_positions = {d.CHANNEL_ORDERBOOK: {"epoch": "e", "offset": 10}}
+        c.recovery_requested[d.CHANNEL_ORDERBOOK] = True
+        c.recovery_results[d.CHANNEL_ORDERBOOK] = {"recoverable": True}
+        self.assertEqual(d.recovery_verdict(c)[0], "NO")
+
+    def test_second_connection_sends_recovery_subscribe_and_records_ack(self):
+        c, records = make_collector()
+        c.initial_subscription_results[d.CHANNEL_ORDERBOOK] = {"epoch": "ob-epoch", "offset": 100}
+        c.initial_subscription_results[d.CHANNEL_MARKET] = {"epoch": "m-epoch", "offset": 200}
+        c.last_offsets[d.CHANNEL_ORDERBOOK] = 105
+        c.last_offsets[d.CHANNEL_MARKET] = 205
+        c.recovery_positions = c.positions_for_recovery()
+        c.recovery_mode = True
+        c.subscribed = {d.CHANNEL_ORDERBOOK: False, d.CHANNEL_MARKET: False}
+        frames = [json.dumps({"id": 1, "connect": {}}),
+                  json.dumps({"id": 2, "subscribe": {"recoverable": True, "recovered": True,
+                                                         "epoch": "ob-epoch", "offset": 106}}),
+                  json.dumps({"id": 3, "subscribe": {"recoverable": True, "recovered": False,
+                                                         "epoch": "m-epoch", "offset": 205}}),
+                  push_frame(d.CHANNEL_ORDERBOOK, ob_data(), offset=106)]
+        conn = FakeConn(frames)
+        clock = Clock()
+        d.run_websocket(lambda: conn, c, 100, now_fn=clock.now, mono_fn=clock.mono)
+        subscribe_payloads = [json.loads(x)["subscribe"] for x in conn.sent if "subscribe" in json.loads(x)]
+        self.assertEqual(subscribe_payloads[0]["offset"], 105)
+        self.assertEqual(subscribe_payloads[0]["epoch"], "ob-epoch")
+        self.assertIs(subscribe_payloads[0]["recover"], True)
+        self.assertIs(c.recovery_results[d.CHANNEL_ORDERBOOK]["recovered"], True)
+        self.assertIs(c.recovery_results[d.CHANNEL_MARKET]["recovered"], False)
+
+    def test_recovery_runner_performs_two_connections_and_gap(self):
+        c, _ = make_collector()
+        c.initial_subscription_results[d.CHANNEL_ORDERBOOK] = {"epoch": "e-ob", "offset": 1}
+        c.initial_subscription_results[d.CHANNEL_MARKET] = {"epoch": "e-m", "offset": 2}
+        c.last_offsets = {d.CHANNEL_ORDERBOOK: 3, d.CHANNEL_MARKET: 4}
+        connections = []
+        def connect():
+            frames = ([json.dumps({"id": 1, "connect": {}}),
+                       json.dumps({"id": 2, "subscribe": {"recoverable": True, "epoch": "e-ob", "offset": 1}}),
+                       json.dumps({"id": 3, "subscribe": {"recoverable": True, "epoch": "e-m", "offset": 2}})]
+                      if not connections else
+                      [json.dumps({"id": 1, "connect": {}}),
+                       json.dumps({"id": 2, "subscribe": {"recovered": True}}),
+                       json.dumps({"id": 3, "subscribe": {"recovered": True}})])
+            conn = FakeConn(frames)
+            connections.append(conn)
+            return conn
+        sleeps = []
+        clock = Clock()
+        d.run_websocket_with_recovery(connect, c, 100, 100, disconnect_gap=7,
+                                      now_fn=clock.now, mono_fn=clock.mono,
+                                      sleep_fn=lambda seconds: sleeps.append(seconds))
+        self.assertEqual(len(connections), 2)
+        self.assertEqual(sleeps, [7])
+        self.assertTrue(all(conn.closed for conn in connections))
+        self.assertIs(c.recovery_results[d.CHANNEL_ORDERBOOK]["recovered"], True)
+
+
 class Safety(unittest.TestCase):
     def setUp(self):
         self.source = Path(d.__file__).read_text(encoding="utf-8")
@@ -465,6 +562,8 @@ class Safety(unittest.TestCase):
 
     def test_constants_match_protocol_and_task(self):
         self.assertEqual(d.TEST_SECONDS, 180)
+        self.assertEqual(d.RECOVERY_GAP_SECONDS, 5)
+        self.assertEqual(d.RECOVERY_TEST_SECONDS, 60)
         self.assertEqual(d.REQUIRED_LEVELS, 5)
         self.assertEqual(d.CHANNELS, ["orderbook:USDT_IRT", "market:USDT_IRT"])
         self.assertEqual(d.REPORT_PATH.name, "bitpin_ws_diagnostic.json")
