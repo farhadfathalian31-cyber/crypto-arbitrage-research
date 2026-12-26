@@ -1,10 +1,11 @@
-```python
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
 """
 Bitpin public WebSocket diagnostic.
-Read-only market data only. No API key and no trading.
+Read-only market data only.
+No API key, no trading, no order placement.
 """
 
 import json
@@ -43,11 +44,8 @@ report = {
     "sequence_candidates": [],
     "errors": [],
     "success": False,
+    "freshness_verified": False,
 }
-
-log_file = None
-started_monotonic = None
-close_timer = None
 
 
 def utc_now():
@@ -60,8 +58,9 @@ def write_log(event, data=None):
         "event": event,
         "data": data,
     }
-    log_file.write(json.dumps(record, ensure_ascii=False) + "\n")
-    log_file.flush()
+
+    with LOG_PATH.open("a", encoding="utf-8") as file:
+        file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def find_candidates(obj, keys, output, path="$"):
@@ -103,16 +102,16 @@ def on_message(ws, message):
 
     try:
         payload = json.loads(message)
-    except json.JSONDecodeError:
-        write_log("non_json_message", message[:2000])
+    except (json.JSONDecodeError, TypeError):
+        write_log("non_json_message", str(message)[:2000])
         return
 
     write_log("message", payload)
 
     if isinstance(payload, dict):
 
-        # Centrifugo application-level ping:
-        # An empty JSON object must be answered with an empty JSON object.
+        # Centrifugo application-level heartbeat.
+        # An empty JSON object must receive an empty JSON response.
         if payload == {}:
             report["application_ping_count"] += 1
 
@@ -120,7 +119,7 @@ def on_message(ws, message):
                 ws.send("{}")
                 report["application_pong_sent_count"] += 1
 
-                write_log("centrifugo_ping_received", {
+                write_log("centrifugo_ping_pong", {
                     "ping_count": report["application_ping_count"],
                     "pong_sent": True,
                 })
@@ -132,10 +131,12 @@ def on_message(ws, message):
 
             except Exception as exc:
                 detail = f"{type(exc).__name__}: {exc}"
+
                 report["errors"].append({
                     "stage": "application_pong",
                     "detail": detail,
                 })
+
                 write_log("centrifugo_pong_error", detail)
                 print("PONG ERROR:", detail)
 
@@ -147,6 +148,7 @@ def on_message(ws, message):
                     "stage": "connect",
                     "detail": payload["error"],
                 })
+
                 print("CONNECT ERROR:", payload["error"])
                 ws.close()
                 return
@@ -155,6 +157,7 @@ def on_message(ws, message):
                 report["connect_acknowledged"] = True
 
                 connect_data = payload.get("connect", {})
+
                 if isinstance(connect_data, dict):
                     report["centrifugo_ping_interval"] = (
                         connect_data.get("ping")
@@ -163,7 +166,10 @@ def on_message(ws, message):
                         connect_data.get("pong")
                     )
 
-                write_log("connect_acknowledged", connect_data)
+                write_log(
+                    "connect_acknowledged",
+                    connect_data,
+                )
 
                 print("CENTRIFUGO CONNECT: ACKNOWLEDGED")
                 print("SUBSCRIBING:", CHANNEL)
@@ -174,6 +180,7 @@ def on_message(ws, message):
                         "channel": CHANNEL,
                     },
                 }))
+
                 return
 
         if payload.get("id") == 2:
@@ -182,13 +189,18 @@ def on_message(ws, message):
                     "stage": "subscribe",
                     "detail": payload["error"],
                 })
+
                 print("SUBSCRIBE ERROR:", payload["error"])
                 ws.close()
                 return
 
             if "subscribe" in payload:
                 report["subscribed"] = True
-                write_log("subscription_acknowledged", payload["subscribe"])
+
+                write_log(
+                    "subscription_acknowledged",
+                    payload["subscribe"],
+                )
 
                 print("SUBSCRIPTION: ACKNOWLEDGED")
                 return
@@ -267,14 +279,11 @@ def on_close(ws, status_code, message):
     }
 
     write_log("websocket_closed", close_data)
+
     print("WEBSOCKET CLOSED:", status_code, message)
 
 
 def main():
-    global log_file, started_monotonic, close_timer
-
-    log_file = LOG_PATH.open("w", encoding="utf-8")
-
     report["started_at_utc"] = utc_now()
     started_monotonic = time.monotonic()
 
@@ -294,7 +303,11 @@ def main():
         on_close=on_close,
     )
 
-    close_timer = threading.Timer(TEST_SECONDS, app.close)
+    close_timer = threading.Timer(
+        TEST_SECONDS,
+        app.close,
+    )
+
     close_timer.daemon = True
     close_timer.start()
 
@@ -305,15 +318,17 @@ def main():
         )
 
     except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+
         report["errors"].append({
             "stage": "run_forever",
-            "detail": f"{type(exc).__name__}: {exc}",
+            "detail": detail,
         })
-        print("RUN ERROR:", exc)
+
+        print("RUN ERROR:", detail)
 
     finally:
-        if close_timer:
-            close_timer.cancel()
+        close_timer.cancel()
 
         report["finished_at_utc"] = utc_now()
 
@@ -331,19 +346,16 @@ def main():
         report["freshness_verified"] = False
 
         report["note"] = (
-            "Local receive time is not proof of exchange freshness. "
-            "Timestamp or sequence candidates require protocol validation. "
+            "Local receive time does not prove exchange freshness. "
+            "Timestamp and sequence candidates require validation. "
             "No orderbook push during the observation window does not "
-            "by itself prove subscription failure because Bitpin may "
-            "publish orderbook updates only when the book changes."
+            "by itself prove subscription failure."
         )
 
         REPORT_PATH.write_text(
             json.dumps(report, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-
-        log_file.close()
 
     print("\nWEBSOCKET OPEN:", report["websocket_opened"])
     print("CONNECT ACK:", report["connect_acknowledged"])
@@ -353,6 +365,7 @@ def main():
         "CENTRIFUGO PING INTERVAL:",
         report["centrifugo_ping_interval"],
     )
+
     print(
         "CENTRIFUGO PONG REQUIRED:",
         report["centrifugo_pong_required"],
@@ -362,14 +375,24 @@ def main():
         "APPLICATION PINGS RECEIVED:",
         report["application_ping_count"],
     )
+
     print(
         "APPLICATION PONGS SENT:",
         report["application_pong_sent_count"],
     )
 
     print("ORDERBOOK PUSH COUNT:", report["push_count"])
-    print("TIME CANDIDATES:", report["exchange_time_candidates"])
-    print("SEQUENCE CANDIDATES:", report["sequence_candidates"])
+
+    print(
+        "TIME CANDIDATES:",
+        report["exchange_time_candidates"],
+    )
+
+    print(
+        "SEQUENCE CANDIDATES:",
+        report["sequence_candidates"],
+    )
+
     print("ERRORS:", report["errors"])
     print("FRESHNESS VERIFIED: NO")
 
@@ -386,4 +409,3 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
-```
