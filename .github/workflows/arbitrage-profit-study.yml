@@ -1,0 +1,74 @@
+name: arbitrage-profit-study
+
+# Read-only study (public GET requests only; no secrets, no API keys, no orders).
+# Manual run: short test (default 5 minutes) or a chunk of the pilot (max 330 minutes).
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "Collection length in minutes (5 = short test, max 330 per run)"
+        default: "5"
+        required: true
+      interval_seconds:
+        description: "Seconds between samples (minimum 5, default 15)"
+        default: "15"
+        required: true
+  # Optional: uncomment for an almost continuous 72 h pilot (one 5.5 h chunk every 6 h => 13 runs).
+  # Remove it again when the pilot is over.
+  # schedule:
+  #   - cron: "0 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arbitrage-profit-study
+  cancel-in-progress: false
+
+jobs:
+  study:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: python -m unittest test_arbitrage_profit_study
+      - name: Collect public order books
+        env:
+          DURATION_MINUTES: ${{ github.event.inputs.duration_minutes || '330' }}
+          INTERVAL_SECONDS: ${{ github.event.inputs.interval_seconds || '15' }}
+        run: |
+          mkdir -p arb_out
+          python - <<'PY'
+          import os, sys
+          d = float(os.environ["DURATION_MINUTES"])
+          if not (1 <= d <= 330):
+              sys.exit("duration_minutes must be between 1 and 330")
+          PY
+          python arbitrage_profit_study.py collect \
+            --out arb_out/samples_${{ github.run_id }}.jsonl \
+            --duration-seconds "$(python -c "import os;print(float(os.environ['DURATION_MINUTES'])*60)")" \
+            --interval "$INTERVAL_SECONDS"
+      - name: Analyze this chunk
+        if: always()
+        run: |
+          if ls arb_out/samples_*.jsonl >/dev/null 2>&1; then
+            python arbitrage_profit_study.py analyze --input arb_out/samples_*.jsonl --out-dir arb_out/report
+          fi
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arbitrage-study-${{ github.run_id }}
+          path: |
+            arb_out/samples_*.jsonl
+            arb_out/samples_*.jsonl.meta.json
+            arb_out/report/report.md
+            arb_out/report/report.json
+            arb_out/report/trades.csv
+            arb_out/report/opportunities.csv
+            arb_out/report/samples.csv
+          retention-days: 30
