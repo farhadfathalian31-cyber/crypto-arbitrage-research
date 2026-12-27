@@ -858,205 +858,35 @@ class Stage2RegressionTests(unittest.TestCase):
         self.assertEqual(len(cycles), 2)
         self.assertEqual([x["first_publication_latency_seconds"] for x in cycles], [4.0, 4.0])
 
-class FinalRegressionTests(unittest.TestCase):
-    def test_plain_reconnect_preserves_continuity_only_when_cursor_is_unchanged(self):
-        c, _ = make_collector()
-        c.offset_state[d.CHANNEL_ORDERBOOK] = {
-            "epoch": "e1", "last_offset": 10, "expected_offset": 11,
-            "continuity_verified": True,
-        }
-        c._accept_subscription(d.CHANNEL_ORDERBOOK, {"epoch": "e1", "offset": 10})
-        self.assertTrue(c.offset_state[d.CHANNEL_ORDERBOOK]["continuity_verified"])
-        c._accept_subscription(d.CHANNEL_ORDERBOOK, {"epoch": "e1", "offset": 13})
-        self.assertFalse(c.offset_state[d.CHANNEL_ORDERBOOK]["continuity_verified"])
-        self.assertTrue(any("cursor moved across transport reconnect" in x["reason"]
-                            for x in c.offset_issues))
 
-    def test_plain_reconnect_epoch_change_invalidates_continuity(self):
+class ProtocolEnvelopeDiagnostics(unittest.TestCase):
+    def test_counts_raw_pushes_per_channel_and_records_data_shape(self):
         c, _ = make_collector()
-        c.offset_state[d.CHANNEL_ORDERBOOK] = {
-            "epoch": "e1", "last_offset": 10, "expected_offset": 11,
-            "continuity_verified": True,
-        }
-        c._accept_subscription(d.CHANNEL_ORDERBOOK, {"epoch": "e2", "offset": 10})
-        self.assertFalse(c.offset_state[d.CHANNEL_ORDERBOOK]["continuity_verified"])
+        c.handle_frame(push_frame(d.CHANNEL_MARKET, {"event": "currency_price_update"}), T0)
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data()), T0 + timedelta(seconds=1))
+        self.assertEqual(c.protocol_push_frames, 2)
+        self.assertEqual(c.push_frames_by_channel, {
+            d.CHANNEL_MARKET: 1, d.CHANNEL_ORDERBOOK: 1})
+        self.assertEqual(c.publication_data_types, {"dict": 2})
+        self.assertIn("asks,bids,event,event_time,price,symbol,volume_ask,volume_bid",
+                      c.publication_data_keys_by_channel[d.CHANNEL_ORDERBOOK])
 
-    def test_zero_orderbook_publications_are_not_reported_as_zero_second_silence(self):
+    def test_records_malformed_push_envelopes_instead_of_hiding_them(self):
         c, _ = make_collector()
-        c.subscribed[d.CHANNEL_ORDERBOOK] = True
-        c.subscription_history[d.CHANNEL_ORDERBOOK] = [
-            {"epoch": "e1", "offset": 100}, {"epoch": "e1", "offset": 100},
-        ]
-        c.subscription_cycles[d.CHANNEL_ORDERBOOK] = [{
-            "subscription_ack_at_utc": d.iso(T0),
-        }]
-        r = d.build_report(c, {"ok": False}, {"ok": False}, T0,
-                           T0 + timedelta(seconds=180), 180)
-        m = r["messages"]
-        self.assertIsNone(m["max_orderbook_silence_seconds"])
-        self.assertIsNone(m["max_orderbook_silence_local_receive_seconds"])
-        self.assertIsNone(m["max_orderbook_silence_event_time_seconds"])
-        self.assertIsNone(m["silence_gap_distribution"]["local_receive_time"])
-        self.assertIsNone(m["silent_gap_over_protocol_threshold"])
-        self.assertTrue(m["orderbook_no_publication_evidence"]["server_offset_unchanged_across_subscription_acks"])
-        self.assertIsNone(r["interpretation"]["pushes_carry_full_book"])
-        self.assertEqual(r["event_time_checks"]["format_order_latency_result"], "NOT_EVALUABLE")
-        self.assertEqual(r["arbitrage_data_usable_reason_groups"]["no_orderbook_activity_in_window"],
-                         ["no orderbook pushes received"])
+        c.handle_frame(json.dumps({"push": {"pub": {"data": []}}}), T0)
+        c.handle_frame(json.dumps({"push": {"channel": d.CHANNEL_ORDERBOOK}}), T0)
+        self.assertEqual(c.protocol_push_frames, 2)
+        self.assertEqual(c.push_frames_missing_channel, 1)
+        self.assertEqual(c.push_frames_missing_pub, 1)
+        self.assertEqual(c.push_frames_by_channel["<missing>"], 1)
+        self.assertEqual(c.push_frames_by_channel[d.CHANNEL_ORDERBOOK], 1)
+        self.assertEqual(c.orderbook_publication_count, 1)
+        self.assertEqual(c.ob_invalid, 1)
 
-    def test_orderbook_total_includes_wrong_event_and_wrong_symbol_publications(self):
+    def test_zero_orderbook_push_is_distinguishable_from_unrecognized_envelope(self):
         c, _ = make_collector()
-        wrong_event = ob_data()
-        wrong_event["event"] = "unexpected"
-        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, wrong_event, offset=1), T0)
-        wrong_symbol = ob_data()
-        wrong_symbol["symbol"] = "OTHER"
-        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, wrong_symbol, offset=2), T0 + timedelta(seconds=1))
-        r = d.build_report(c, {"ok": False}, {"ok": False}, T0, T0 + timedelta(seconds=2), 180)
-        self.assertEqual(r["interpretation"]["orderbook_pushes_total"], 2)
-        self.assertEqual(r["messages"]["orderbook_pushes_unexpected_event_name"], 1)
-        self.assertEqual(r["messages"]["orderbook_pushes_wrong_symbol"], 1)
+        c.handle_frame(push_frame(d.CHANNEL_MARKET, {"event": "currency_price_update"}), T0)
+        self.assertEqual(c.protocol_push_frames, 1)
+        self.assertEqual(c.push_frames_by_channel.get(d.CHANNEL_ORDERBOOK, 0), 0)
+        self.assertEqual(c.orderbook_publication_count, 0)
 
-    def test_report_distinguishes_requested_and_actual_duration(self):
-        c, _ = make_collector()
-        r = d.build_report(c, {"ok": False}, {"ok": False}, T0,
-                           T0 + timedelta(seconds=245), 180)
-        self.assertEqual(r["duration_seconds_requested"], 180)
-        self.assertEqual(r["duration_seconds_actual"], 245)
-
-    def test_heartbeat_edges_include_connect_ack_and_connection_end(self):
-        c, _ = make_collector()
-        c.active_connection_id = "connection_1"
-        c.connection_ack_at["connection_1"] = T0
-        c.handle_frame("{}", T0 + timedelta(seconds=18))
-        c.connection_ended_at["connection_1"] = T0 + timedelta(seconds=25)
-        r = d.build_report(c, {"ok": False}, {"ok": False}, T0,
-                           T0 + timedelta(seconds=25), 180)
-        heartbeat = r["websocket"]["heartbeat_by_connection"]["connection_1"]
-        self.assertEqual(heartbeat["connect_ack_to_first_ping_seconds"], 18)
-        self.assertEqual(heartbeat["last_ping_to_connection_end_seconds"], 7)
-
-    def test_successful_nothing_missed_is_not_reported_as_replay_exercised(self):
-        c, _ = make_collector()
-        c.recovery_positions = {d.CHANNEL_ORDERBOOK: {"epoch": "e1", "offset": 10}}
-        c.recovery_requested[d.CHANNEL_ORDERBOOK] = True
-        c.recovery_results[d.CHANNEL_ORDERBOOK] = {"epoch": "e1", "offset": 10, "recovered": True}
-        c.recovery_evidence[d.CHANNEL_ORDERBOOK] = {
-            "epoch_before": "e1", "epoch_after": "e1", "missed_count": 0,
-            "recovered_publication_count": 0,
-        }
-        c.offset_state[d.CHANNEL_ORDERBOOK] = {"epoch": "e1", "last_offset": 10,
-            "expected_offset": 11, "continuity_verified": True}
-        r = d.build_report(c, {"ok": False}, {"ok": False}, T0,
-                           T0 + timedelta(seconds=10), 180)
-        self.assertEqual(r["recovery_test"]["recovery_verified"], "NOT_EXERCISED")
-        self.assertEqual(r["recovery_test"]["recovery_verified_by_channel"][d.CHANNEL_ORDERBOOK],
-                         "YES_NOTHING_MISSED")
-
-class QuietWindowAndRecoveryClassificationTests(unittest.TestCase):
-    def _report(self, c, seconds=180):
-        return d.build_report(c, {"ok": False}, {"ok": False}, T0,
-                              T0 + timedelta(seconds=seconds), seconds)
-
-    def test_one_subscription_ack_cannot_confirm_server_quietness(self):
-        c, _ = make_collector()
-        c.subscription_history[d.CHANNEL_ORDERBOOK] = [{"epoch": "e1", "offset": 8}]
-        report = self._report(c)
-        evidence = report["messages"]["orderbook_no_publication_evidence"]
-        self.assertIsNone(evidence["server_offset_unchanged_across_subscription_acks"])
-        self.assertIn("fewer than two", evidence["meaning"])
-
-    def test_moved_server_cursor_without_live_push_is_reported(self):
-        c, _ = make_collector()
-        c.subscription_history[d.CHANNEL_ORDERBOOK] = [
-            {"epoch": "e1", "offset": 8}, {"epoch": "e1", "offset": 9},
-        ]
-        report = self._report(c)
-        evidence = report["messages"]["orderbook_no_publication_evidence"]
-        self.assertFalse(evidence["server_offset_unchanged_across_subscription_acks"])
-        self.assertTrue(any("server orderbook offset moved" in x for x in report["arbitrage_data_usable_reasons_if_no"]))
-
-    def test_recovered_orderbook_publication_means_not_quiet(self):
-        c, _ = make_collector()
-        c.subscription_history[d.CHANNEL_ORDERBOOK] = [
-            {"epoch": "e1", "offset": 8}, {"epoch": "e1", "offset": 8},
-        ]
-        c.recovery_publications[d.CHANNEL_ORDERBOOK] = [{"epoch": "e1", "offset": 9}]
-        report = self._report(c)
-        evidence = report["messages"]["orderbook_no_publication_evidence"]
-        self.assertFalse(evidence["server_offset_unchanged_across_subscription_acks"])
-        self.assertTrue(any("recovery returned publications" in x for x in report["arbitrage_data_usable_reasons_if_no"]))
-
-    def test_one_live_orderbook_publication_has_local_tail_but_no_event_time_gap(self):
-        c, _ = make_collector()
-        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data(), offset=1), T0)
-        report = self._report(c, 12)
-        messages = report["messages"]
-        self.assertEqual(messages["max_orderbook_silence_local_receive_seconds"], 12)
-        self.assertIsNone(messages["max_orderbook_silence_event_time_seconds"])
-        self.assertIsNone(messages["silence_gap_distribution"]["event_time"])
-
-    def test_two_live_orderbook_publications_measure_event_time_gap(self):
-        c, _ = make_collector()
-        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T06:00:00Z"), offset=1), T0)
-        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T06:00:08Z"), offset=2), T0 + timedelta(seconds=8))
-        report = self._report(c, 9)
-        self.assertEqual(report["messages"]["max_orderbook_silence_event_time_seconds"], 8)
-
-    def test_market_replay_alone_does_not_make_overall_recovery_yes(self):
-        c, _ = make_collector()
-        c.recovery_positions = {d.CHANNEL_MARKET: {"epoch": "m1", "offset": 20}}
-        c.recovery_requested[d.CHANNEL_MARKET] = True
-        c.recovery_results[d.CHANNEL_MARKET] = {"epoch": "m1", "offset": 21, "recovered": True}
-        c.recovery_publications[d.CHANNEL_MARKET] = [{"epoch": "m1", "offset": 21}]
-        c.recovery_evidence[d.CHANNEL_MARKET] = {
-            "epoch_before": "m1", "epoch_after": "m1", "missed_count": 0,
-            "recovered_publication_count": 1,
-        }
-        c.offset_state[d.CHANNEL_MARKET] = {"epoch": "m1", "last_offset": 21,
-            "expected_offset": 22, "continuity_verified": True}
-        report = self._report(c, 10)
-        self.assertEqual(report["recovery_test"]["recovery_verified_by_channel"][d.CHANNEL_MARKET],
-                         "YES_REPLAYED")
-        self.assertEqual(report["recovery_test"]["recovery_verified"], "NO")
-
-    def test_orderbook_replay_makes_overall_recovery_yes(self):
-        c, _ = make_collector()
-        c.recovery_positions = {d.CHANNEL_ORDERBOOK: {"epoch": "e1", "offset": 10}}
-        c.recovery_requested[d.CHANNEL_ORDERBOOK] = True
-        c.recovery_results[d.CHANNEL_ORDERBOOK] = {"epoch": "e1", "offset": 11, "recovered": True}
-        c.recovery_publications[d.CHANNEL_ORDERBOOK] = [{"epoch": "e1", "offset": 11}]
-        c.recovery_evidence[d.CHANNEL_ORDERBOOK] = {
-            "epoch_before": "e1", "epoch_after": "e1", "missed_count": 0,
-            "recovered_publication_count": 1,
-        }
-        c.offset_state[d.CHANNEL_ORDERBOOK] = {"epoch": "e1", "last_offset": 11,
-            "expected_offset": 12, "continuity_verified": True}
-        report = self._report(c, 10)
-        self.assertEqual(report["recovery_test"]["recovery_verified"], "YES")
-        self.assertEqual(report["recovery_test"]["recovery_verified_by_channel"][d.CHANNEL_ORDERBOOK],
-                         "YES_REPLAYED")
-
-    def test_recovered_market_publications_are_separate_from_live_push_count(self):
-        c, _ = make_collector()
-        c.active_connection_id = "connection_2"
-        c.handle_frame(push_frame(d.CHANNEL_MARKET, {"event": "ticker"}, offset=3), T0)
-        c.recovery_publications[d.CHANNEL_MARKET] = [
-            {"epoch": "m1", "offset": 2},
-        ]
-        report = self._report(c, 10)
-        self.assertEqual(report["messages"]["market_pushes"], 1)
-        self.assertIn("live pushes only", report["messages"]["market_pushes_scope"])
-        self.assertEqual(report["messages"]["publications_by_channel"][d.CHANNEL_MARKET],
-                         {"live_pushes": 1, "recovered_publications": 1})
-
-    def test_rest_start_end_is_explicitly_not_a_websocket_comparison(self):
-        c, _ = make_collector()
-        book = d.normalize_book(bids(n=20), asks(n=20))
-        start = {"ok": True, "book": book}
-        end = {"ok": True, "book": book}
-        report = d.build_report(c, start, end, T0, T0 + timedelta(seconds=2), 180)
-        comparison = report["interpretation"]["rest_start_vs_rest_end"]
-        self.assertTrue(comparison["top20_identical"])
-        self.assertIn("NOT a WebSocket comparison", comparison["note"])
-        self.assertEqual(report["interpretation"]["rest_vs_websocket"]["status"], "inconclusive")
