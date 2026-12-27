@@ -857,6 +857,47 @@ def orderbook_no_publication_evidence(collector, finished):
     }
 
 
+def orderbook_absence_assessment(collector, finished, rest_start_vs_end):
+    """Separate 'server published nothing' from 'client lost or rejected it'.
+
+    Only meaningful when no VALID orderbook push exists. It records the evidence and a
+    conservative label; it never states WHY the server published nothing.
+    """
+    if collector.ob_pushes:
+        return None
+    evidence = orderbook_no_publication_evidence(collector, finished)
+    envelopes = collector.push_frames_by_channel.get(CHANNEL_ORDERBOOK, 0)
+    acks = len(collector.subscription_history.get(CHANNEL_ORDERBOOK, []))
+    unchanged = evidence["server_offset_unchanged_across_subscription_acks"]
+    if acks == 0:
+        label = "SUBSCRIPTION_NOT_CONFIRMED"
+    elif envelopes > 0:
+        label = "ORDERBOOK_ENVELOPES_RECEIVED_BUT_NONE_VALID"
+    elif unchanged is True:
+        label = "NO_ORDERBOOK_ENVELOPE_AND_SERVER_CURSOR_UNCHANGED"
+    elif unchanged is False:
+        label = "NO_ORDERBOOK_ENVELOPE_BUT_SERVER_CURSOR_MOVED"
+    else:
+        label = "NO_ORDERBOOK_ENVELOPE_SERVER_CURSOR_UNCONFIRMED"
+    return {
+        "label": label,
+        "orderbook_subscription_acknowledgements": acks,
+        "orderbook_envelopes_received": envelopes,
+        "market_envelopes_received": collector.push_frames_by_channel.get(CHANNEL_MARKET, 0),
+        "orderbook_invalid_unexpected_or_wrong_symbol": (
+            collector.ob_invalid + collector.ob_wrong_event + collector.ob_wrong_symbol),
+        "server_offset_unchanged_across_subscription_acks": unchanged,
+        "rest_start_end_top20_identical": (
+            rest_start_vs_end["top20_identical"] if rest_start_vs_end else None),
+        "consistent_with_server_not_publishing": label == "NO_ORDERBOOK_ENVELOPE_AND_SERVER_CURSOR_UNCHANGED",
+        "limits": [
+            "based on Centrifugo offsets (incremented per publication) and on envelopes seen by this client",
+            "cannot show why the channel was quiet (no book change vs. a publisher-side fault)",
+            "does not show that the market was quiet; REST start/end equality is a weak side check only",
+        ],
+    }
+
+
 def build_report(collector, rest_start, rest_end, started, finished, duration):
     ob_total = collector.orderbook_publication_count
     collector.finished_at = finished
@@ -903,6 +944,8 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
         "status": "inconclusive",
         "reason": "no in-session REST/WebSocket comparison was completed",
     }
+
+    absence_assessment = orderbook_absence_assessment(collector, finished, rest_start_vs_end)
 
     recovery_by_channel = {}
     for channel in CHANNELS:
@@ -1110,6 +1153,7 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "publications_missing_data": collector.publications_missing_data,
             "publication_data_types": collector.publication_data_types,
             "publication_data_keys_by_channel": collector.publication_data_keys_by_channel,
+            "orderbook_absence_assessment": absence_assessment,
             "interpretation": "If orderbook channel count is zero, no orderbook push envelope was observed. "
                 "If orderbook envelopes exist but valid pushes are zero, inspect their data keys/types and "
                 "orderbook invalid/event/symbol counters to identify parser or payload-shape mismatch. "
@@ -1453,6 +1497,9 @@ def main():
     print("ORDERBOOK PUSHES:", report["messages"]["orderbook_pushes_valid"],
           "| MARKET PUSHES:", report["messages"]["market_pushes"])
     print("RAW PUSH FRAMES BY CHANNEL:", report["protocol_diagnostics"]["push_frames_by_channel"])
+    assessment = report["protocol_diagnostics"]["orderbook_absence_assessment"]
+    if assessment is not None:
+        print("ORDERBOOK ABSENCE ASSESSMENT:", assessment["label"])
     print("PUSH ENVELOPE ANOMALIES:", {
         "missing_channel": report["protocol_diagnostics"]["push_frames_missing_channel"],
         "missing_pub": report["protocol_diagnostics"]["push_frames_missing_pub_object"],

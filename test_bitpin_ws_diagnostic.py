@@ -780,9 +780,6 @@ class Safety(unittest.TestCase):
         self.assertEqual(d.LOG_PATH.name, "bitpin_ws_diagnostic.jsonl")
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
 class Stage2RegressionTests(unittest.TestCase):
     def test_aggregate_recovery_does_not_hide_market_replay(self):
         c, _ = make_collector()
@@ -933,3 +930,197 @@ class ProtocolEnvelopeDiagnostics(unittest.TestCase):
         self.assertEqual(c.push_frames_by_channel.get(d.CHANNEL_ORDERBOOK, 0), 0)
         self.assertEqual(c.orderbook_publication_count, 0)
 
+
+# ----------------------------------------------------------------------------- orderbook absence / real-format regression
+
+def real_shape_book(levels=50, top_bid=290399, top_ask=290702):
+    """Same key set and value types as the real orderbook publications captured on 2026-12-26."""
+    return {
+        "asks": [[str(top_ask + i * 7), "%d.00" % (i + 1)] for i in range(levels)],
+        "bids": [[str(top_bid - i * 7), "%d.50" % (i + 1)] for i in range(levels)],
+        "event": "market_data", "event_time": "2026-12-26T10:57:23.671720Z",
+        "symbol": "USDT_IRT", "volume_ask": "12345.5", "volume_bid": "6789.25",
+    }
+
+
+def ack_frame(command_id, epoch, offset, **extra):
+    body = {"recoverable": True, "epoch": epoch, "offset": offset, "positioned": True}
+    body.update(extra)
+    return json.dumps({"id": command_id, "subscribe": body})
+
+
+def run7_like(market_pushes=24, second_ob_offset=1763761, ob_envelopes=()):
+    """Both channels subscribed, market keeps publishing, orderbook silent, one market replay."""
+    c, _ = make_collector()
+    c.active_connection_id = "connection_1"
+    c.handle_frame(json.dumps({"id": 1, "connect": {"ping": 25, "pong": True}}), T0)
+    c.handle_frame(ack_frame(2, "ob", 1763761), T0 + timedelta(seconds=1))
+    c.handle_frame(ack_frame(3, "mk", 700000), T0 + timedelta(seconds=1))
+    for i in range(market_pushes - 1):
+        c.handle_frame(push_frame(d.CHANNEL_MARKET, {"event": "candle_update"}, offset=700001 + i, epoch="mk"),
+                       T0 + timedelta(seconds=10 * (i + 1)))
+    for frame in ob_envelopes:
+        c.handle_frame(frame, T0 + timedelta(seconds=30))
+    c.recovery_positions = c.positions_for_recovery()
+    c.recovery_mode = True
+    for channel in d.CHANNELS:
+        c.subscribed[channel] = False
+    c.active_connection_id = "connection_2"
+    c.handle_frame(json.dumps({"id": 1, "connect": {"ping": 25, "pong": True}}), T0 + timedelta(seconds=300))
+    c.handle_frame(ack_frame(2, "ob", second_ob_offset, recovered=True), T0 + timedelta(seconds=301))
+    last_market = 700000 + market_pushes - 1
+    c.handle_frame(ack_frame(3, "mk", last_market, recovered=True,
+                             publications=[{"offset": last_market + 1, "data": {"event": "candle_update"}}]),
+                   T0 + timedelta(seconds=301))
+    return c
+
+
+def run7_report(c):
+    return report_for(c, finished=T0 + timedelta(seconds=360))
+
+
+class RealFormatOrderbookRegression(unittest.TestCase):
+    def test_real_shape_50_level_book_is_a_valid_full_book(self):
+        c, _ = make_collector()
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, real_shape_book(), offset=1758859), T0)
+        self.assertEqual(len(c.ob_pushes), 1)
+        p = c.ob_pushes[0]
+        self.assertEqual((len(p["book"]["bids"]), len(p["book"]["asks"])), (50, 50))
+        self.assertEqual(p["problems"], [])
+        self.assertEqual(p["event_time"], datetime(2026, 12, 26, 10, 57, 23, 671720, tzinfo=timezone.utc))
+        self.assertEqual(c.ob_invalid + c.ob_wrong_event + c.ob_wrong_symbol, 0)
+        self.assertEqual(c.push_frames_by_channel, {d.CHANNEL_ORDERBOOK: 1})
+
+    def test_orderbook_and_market_push_in_one_frame_are_both_processed(self):
+        c, _ = make_collector()
+        frame = (push_frame(d.CHANNEL_ORDERBOOK, real_shape_book(), offset=5) + "\n" +
+                 push_frame(d.CHANNEL_MARKET, {"event": "currency_price_update"}, offset=9))
+        c.handle_frame(frame, T0)
+        self.assertEqual(len(c.ob_pushes), 1)
+        self.assertEqual(c.market_pushes, 1)
+        self.assertEqual(c.push_frames_by_channel, {d.CHANNEL_ORDERBOOK: 1, d.CHANNEL_MARKET: 1})
+
+    def test_orderbook_push_after_long_market_only_period_is_not_dropped(self):
+        c = run7_like(market_pushes=10)
+        c.recovery_mode = False
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, real_shape_book(), offset=1763762),
+                       T0 + timedelta(seconds=400))
+        self.assertEqual(len(c.ob_pushes), 1)
+        self.assertEqual(c.orderbook_publication_count, 1)
+
+    def test_other_symbol_orderbook_channel_is_not_counted_as_ours(self):
+        c, _ = make_collector()
+        c.handle_frame(push_frame("orderbook:BTC_IRT", real_shape_book(), offset=1), T0)
+        self.assertEqual(len(c.ob_pushes), 0)
+        self.assertEqual(c.orderbook_publication_count, 0)
+        self.assertEqual(c.other_pushes, 1)
+
+    def test_subscribe_command_uses_the_documented_channel_names_only(self):
+        c, _ = make_collector()
+        replies = c.handle_frame(json.dumps({"id": 1, "connect": {}}), T0)
+        channels = [json.loads(r)["subscribe"]["channel"] for r in replies]
+        self.assertEqual(channels, ["orderbook:USDT_IRT", "market:USDT_IRT"])
+        for r in replies:
+            self.assertEqual(set(json.loads(r)["subscribe"]), {"channel"})  # no recover on first subscribe
+
+
+class OrderbookAbsenceAssessment(unittest.TestCase):
+    def assess(self, c):
+        return run7_report(c)["protocol_diagnostics"]["orderbook_absence_assessment"]
+
+    def test_run7_like_scenario_is_consistent_with_server_not_publishing(self):
+        a = self.assess(run7_like())
+        self.assertEqual(a["label"], "NO_ORDERBOOK_ENVELOPE_AND_SERVER_CURSOR_UNCHANGED")
+        self.assertTrue(a["consistent_with_server_not_publishing"])
+        self.assertEqual(a["orderbook_envelopes_received"], 0)
+        self.assertEqual(a["market_envelopes_received"], 23)
+        self.assertEqual(a["orderbook_subscription_acknowledgements"], 2)
+        self.assertEqual(a["orderbook_invalid_unexpected_or_wrong_symbol"], 0)
+        self.assertTrue(a["limits"])
+
+    def test_moved_server_cursor_is_not_labelled_as_quiet(self):
+        a = self.assess(run7_like(second_ob_offset=1763790))
+        self.assertEqual(a["label"], "NO_ORDERBOOK_ENVELOPE_BUT_SERVER_CURSOR_MOVED")
+        self.assertFalse(a["consistent_with_server_not_publishing"])
+
+    def test_single_acknowledgement_leaves_cursor_unconfirmed(self):
+        c, _ = make_collector()
+        c.active_connection_id = "connection_1"
+        c.handle_frame(ack_frame(2, "ob", 10), T0)
+        a = self.assess(c)
+        self.assertEqual(a["label"], "NO_ORDERBOOK_ENVELOPE_SERVER_CURSOR_UNCONFIRMED")
+        self.assertFalse(a["consistent_with_server_not_publishing"])
+
+    def test_no_acknowledgement_means_subscription_not_confirmed(self):
+        c, _ = make_collector()
+        a = self.assess(c)
+        self.assertEqual(a["label"], "SUBSCRIPTION_NOT_CONFIRMED")
+        self.assertFalse(a["consistent_with_server_not_publishing"])
+
+    def test_envelopes_received_but_invalid_points_at_payload_not_server(self):
+        bad = push_frame(d.CHANNEL_ORDERBOOK, {"event": "market_data", "symbol": "USDT_IRT",
+                                               "bids": "x", "asks": []}, offset=1763762)
+        a = self.assess(run7_like(ob_envelopes=[bad]))
+        self.assertEqual(a["label"], "ORDERBOOK_ENVELOPES_RECEIVED_BUT_NONE_VALID")
+        self.assertEqual(a["orderbook_envelopes_received"], 1)
+        self.assertFalse(a["consistent_with_server_not_publishing"])
+
+    def test_assessment_is_null_when_a_valid_orderbook_push_exists(self):
+        c = run7_like(ob_envelopes=[push_frame(d.CHANNEL_ORDERBOOK, real_shape_book(), offset=1763762)])
+        self.assertIsNone(self.assess(c))
+
+    def test_rest_start_end_equality_is_recorded_as_weak_side_check(self):
+        c = run7_like()
+        book = d.normalize_book(bids(n=20), asks(n=20))
+        ok = {"ok": True, "http_status": 200, "book": book, "bids": 20, "asks": 20}
+        a = report_for(c, ok, dict(ok), finished=T0 + timedelta(seconds=360))[
+            "protocol_diagnostics"]["orderbook_absence_assessment"]
+        self.assertIs(a["rest_start_end_top20_identical"], True)
+        self.assertIsNone(self.assess(run7_like())["rest_start_end_top20_identical"])
+
+
+class Run7LikeVerdicts(unittest.TestCase):
+    def test_usable_stays_no_and_rest_ws_stays_inconclusive(self):
+        r = run7_report(run7_like())
+        self.assertEqual(r["messages"]["orderbook_pushes_valid"], 0)
+        self.assertEqual(r["arbitrage_data_usable"], "NO")
+        self.assertIn("no orderbook pushes received", r["arbitrage_data_usable_reasons_if_no"])
+        self.assertEqual(r["interpretation"]["rest_vs_websocket"]["status"], "inconclusive")
+        self.assertIsNone(r["messages"]["max_orderbook_silence_seconds"])
+        self.assertEqual(r["freshness_verified"], "NOT_VERIFIED")
+
+    def test_recovery_is_reported_per_channel_and_not_generalised(self):
+        rec = run7_report(run7_like())["recovery_test"]
+        by = rec["recovery_verified_by_channel"]
+        self.assertEqual(by[d.CHANNEL_ORDERBOOK], "YES_NOTHING_MISSED")
+        self.assertEqual(by[d.CHANNEL_MARKET], "YES_REPLAYED")
+        self.assertEqual(rec["recovery_verified"], "PARTIAL")
+        self.assertNotEqual(rec["recovery_verified"], "YES")
+
+    def test_failed_orderbook_recovery_does_not_change_market_status(self):
+        c = run7_like()
+        c.recovery_results[d.CHANNEL_ORDERBOOK] = {"recovered": False, "epoch": "ob", "offset": 1763800}
+        by = run7_report(c)["recovery_test"]["recovery_verified_by_channel"]
+        self.assertEqual(by[d.CHANNEL_ORDERBOOK], "NO")
+        self.assertEqual(by[d.CHANNEL_MARKET], "YES_REPLAYED")
+
+    def test_failed_market_recovery_does_not_change_orderbook_status(self):
+        c = run7_like()
+        c.recovery_results[d.CHANNEL_MARKET] = {"recovered": False, "epoch": "mk", "offset": 700100}
+        by = run7_report(c)["recovery_test"]["recovery_verified_by_channel"]
+        self.assertEqual(by[d.CHANNEL_MARKET], "NO")
+        self.assertEqual(by[d.CHANNEL_ORDERBOOK], "YES_NOTHING_MISSED")
+
+    def test_report_with_assessment_is_json_serializable_and_flags_kept(self):
+        text = json.dumps(run7_report(run7_like()), ensure_ascii=False)
+        self.assertIn('"trading_enabled": false', text)
+        self.assertIn('"api_key_used": false', text)
+
+    def test_source_still_has_no_post_or_auth_after_the_change(self):
+        source = Path(d.__file__).read_text(encoding="utf-8").lower()
+        for word in ("method=\"post\"", "authorization", "x-api-key", "os.environ", "subprocess"):
+            self.assertNotIn(word, source, word)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
