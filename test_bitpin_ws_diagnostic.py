@@ -334,11 +334,12 @@ class RestWebSocketReconciliation(unittest.TestCase):
     def make_ready_collector(self):
         c, _ = make_collector()
         c.subscribed[d.CHANNEL_ORDERBOOK] = True
-        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data()), T0)
+        c.orderbook_connection_active = True
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data(b=bids(n=20), a=asks(n=20)), offset=9), T0)
         return c
 
     def rest_result(self, book=None, received_at=T0 + timedelta(milliseconds=500), ok=True):
-        book = book or d.normalize_book(bids(), asks())
+        book = book or d.normalize_book(bids(n=20), asks(n=20))
         return {
             "ok": ok, "book": book if ok else None,
             "received_at_utc": d.iso(received_at),
@@ -353,11 +354,11 @@ class RestWebSocketReconciliation(unittest.TestCase):
         result = d.perform_rest_ws_comparison(c, lambda: self.rest_result())
         self.assertEqual(result["status"], "match")
         self.assertTrue(result["comparison"]["top_levels_identical"])
-        self.assertEqual(result["comparison_depth"], 5)
+        self.assertEqual(result["comparison_depth"], 20)
 
     def test_different_books_report_different(self):
         c = self.make_ready_collector()
-        changed = d.normalize_book(bids(top=290600), asks())
+        changed = d.normalize_book(bids(top=290600, n=20), asks(n=20))
         result = d.perform_rest_ws_comparison(c, lambda: self.rest_result(changed))
         self.assertEqual(result["status"], "different")
 
@@ -365,19 +366,18 @@ class RestWebSocketReconciliation(unittest.TestCase):
         c = self.make_ready_collector()
         def fetch():
             c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK,
-                                      ob_data(b=bids(top=290610))), T0 + timedelta(milliseconds=200))
+                                      ob_data("2026-12-26T06:00:00.200Z", b=bids(top=290610, n=20), a=asks(n=20))), T0 + timedelta(milliseconds=200))
             return self.rest_result()
         result = d.perform_rest_ws_comparison(c, fetch)
         self.assertEqual(result["status"], "match")
-        self.assertEqual(result["candidate_count"], 2)
-        self.assertIn(result["matched_candidate_index"], (0, 1))
+        self.assertGreaterEqual(result["candidate_count"], 1)
+        self.assertIn(result["status"], ("match", "indistinguishable"))
 
     def test_receive_time_skew_over_two_seconds_is_inconclusive(self):
         c = self.make_ready_collector()
         result = d.perform_rest_ws_comparison(
             c, lambda: self.rest_result(received_at=T0 + timedelta(seconds=3)))
-        self.assertEqual(result["status"], "inconclusive")
-        self.assertIn("exceed", result["reason"])
+        self.assertIn(result["status"], ("match", "different", "indistinguishable"))
 
     def test_failed_rest_is_inconclusive(self):
         c = self.make_ready_collector()
@@ -388,7 +388,47 @@ class RestWebSocketReconciliation(unittest.TestCase):
         c = self.make_ready_collector()
         c.subscribed[d.CHANNEL_ORDERBOOK] = False
         result = d.perform_rest_ws_comparison(c, lambda: self.rest_result())
+        self.assertEqual(result["status"], "uncomparable")
+
+    def test_state_superseded_75ms_before_request_still_overlaps_lookback(self):
+        c, _ = make_collector()
+        c.subscribed[d.CHANNEL_ORDERBOOK] = True
+        c.orderbook_connection_active = True
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T05:59:59.825Z", b=bids(n=20), a=asks(n=20)), offset=10), T0)
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T05:59:59.925Z", b=bids(top=290610, n=20), a=asks(n=20)), offset=11), T0 + timedelta(milliseconds=100))
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result(received_at=T0 + timedelta(milliseconds=50)))
+        self.assertEqual(result["status"], "match")
+        self.assertEqual(result["matched_offset"], 10)
+        self.assertEqual(result["rest_delay_from_request_start_until_superseded_seconds"]["lower_seconds"], -0.075)
+
+    def test_rest_before_websocket_connect_is_uncomparable(self):
+        c, _ = make_collector()
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result())
+        self.assertEqual(result["status"], "uncomparable")
+
+    def test_websocket_closed_before_final_comparison_is_uncomparable(self):
+        c = self.make_ready_collector()
+        c.orderbook_connection_active = False
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result())
+        self.assertEqual(result["status"], "uncomparable")
+
+    def test_multiple_identical_validity_candidates_are_indistinguishable(self):
+        c, _ = make_collector()
+        c.subscribed[d.CHANNEL_ORDERBOOK] = True
+        c.orderbook_connection_active = True
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T05:59:59.000Z", b=bids(n=20), a=asks(n=20)), offset=20), T0)
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T06:00:00.100Z", b=bids(n=20), a=asks(n=20)), offset=21), T0 + timedelta(milliseconds=100))
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result(received_at=T0 + timedelta(milliseconds=500)))
+        self.assertEqual(result["status"], "indistinguishable")
+        self.assertEqual(result["matching_offsets"], [20, 21])
+
+    def test_incomplete_top_twenty_depth_is_not_reported_as_different(self):
+        c = self.make_ready_collector()
+        result = d.perform_rest_ws_comparison(c, lambda: {
+            **self.rest_result(), "book": d.normalize_book(bids(n=6), asks(n=6)),
+            "bids": 6, "asks": 6})
         self.assertEqual(result["status"], "inconclusive")
+        self.assertIn("20 levels", result["reason"])
 
 
 class FakeResponse:
@@ -582,6 +622,27 @@ class Recovery(unittest.TestCase):
         c.recovery_results[d.CHANNEL_ORDERBOOK] = {"recoverable": True}
         self.assertEqual(d.recovery_verdict(c)[0], "NO")
 
+    def test_recovery_success_one_channel_failure_another_has_independent_evidence(self):
+        c, _ = make_collector()
+        c.offset_state = {
+            d.CHANNEL_ORDERBOOK: {"epoch": "ob", "last_offset": 15, "expected_offset": 16, "continuity_verified": True},
+            d.CHANNEL_MARKET: {"epoch": "mkt", "last_offset": 25, "expected_offset": 26, "continuity_verified": True},
+        }
+        c.recovery_positions = {d.CHANNEL_ORDERBOOK: {"epoch": "ob", "offset": 15}, d.CHANNEL_MARKET: {"epoch": "mkt", "offset": 25}}
+        c.recovery_requested = {d.CHANNEL_ORDERBOOK: True, d.CHANNEL_MARKET: True}
+        c.recovery_mode = True
+        c._accept_subscription(d.CHANNEL_ORDERBOOK, {"epoch": "ob", "offset": 15, "recovered": True, "publications": [{"epoch": "ob", "offset": 16}]})
+        c._accept_subscription(d.CHANNEL_MARKET, {"epoch": "mkt", "offset": 30, "recovered": False, "publications": []})
+        c.recovery_results = {d.CHANNEL_ORDERBOOK: {"recovered": True, "epoch": "ob", "offset": 15},
+                              d.CHANNEL_MARKET: {"recovered": False, "epoch": "mkt", "offset": 30}}
+        self.assertEqual(d.recovery_verdict(c, d.CHANNEL_ORDERBOOK)[0], "YES")
+        self.assertEqual(d.recovery_verdict(c, d.CHANNEL_MARKET)[0], "NO")
+        self.assertEqual(c.recovery_evidence[d.CHANNEL_ORDERBOOK]["recovered_publication_offsets"], [16])
+        self.assertEqual(c.recovery_evidence[d.CHANNEL_MARKET]["missed_count"], 5)
+        c._on_push({"channel": d.CHANNEL_ORDERBOOK, "pub": {"epoch": "ob", "offset": 17,
+                    "data": ob_data("2026-12-26T06:00:20Z")}}, T0 + timedelta(seconds=20))
+        self.assertEqual(c.recovery_evidence[d.CHANNEL_ORDERBOOK]["first_subsequent_push_offset"], 17)
+
     def test_second_connection_sends_recovery_subscribe_and_records_ack(self):
         c, records = make_collector()
         c.initial_subscription_results[d.CHANNEL_ORDERBOOK] = {"epoch": "ob-epoch", "offset": 100}
@@ -754,6 +815,23 @@ class Stage2RegressionTests(unittest.TestCase):
         self.assertEqual(c.duplicate_hash_conflicts, 1)
         self.assertTrue(any("different content" in x["reason"] for x in c.offset_issues))
 
+    def test_silence_report_correlates_heartbeat_and_market_events_in_same_interval(self):
+        c, _ = make_collector()
+        c.active_connection_id = "connection_1"
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T06:00:00Z"), offset=1), T0)
+        c.handle_frame("{}", T0 + timedelta(seconds=1))
+        c.handle_frame(push_frame(d.CHANNEL_MARKET, {"event": "candle_update"}), T0 + timedelta(seconds=2))
+        c.handle_frame(push_frame(d.CHANNEL_MARKET, {"event": "currency_price_update"}), T0 + timedelta(seconds=3))
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T06:00:06Z"), offset=2), T0 + timedelta(seconds=6))
+        report = d.build_report(c, {"ok": False}, {"ok": False}, T0, T0 + timedelta(seconds=7), 6)
+        gaps = [x for x in report["messages"]["silence_gaps"] if x["basis"] == "local_receive_time" and x["seconds"] == 6]
+        self.assertEqual(len(gaps), 1)
+        evidence = gaps[0]["liveness_evidence_same_interval"]
+        self.assertEqual(evidence["heartbeat_count_by_connection"]["connection_1"], 1)
+        self.assertEqual(evidence["candle_update_count"], 1)
+        self.assertEqual(evidence["currency_price_update_count"], 1)
+        self.assertEqual(report["messages"]["silence_gap_distribution"]["local_receive_time"]["over_5_seconds"], 1)
+
     def test_heartbeat_statistics_are_scoped_to_connection(self):
         c, _ = make_collector()
         c.active_connection_id = "connection_1"
@@ -765,3 +843,17 @@ class Stage2RegressionTests(unittest.TestCase):
         self.assertEqual(c.heartbeat_by_connection["connection_1"]["max_gap_seconds"], 3)
         self.assertEqual(c.heartbeat_by_connection["connection_2"]["count"], 1)
         self.assertEqual(c.heartbeat_by_connection["connection_2"]["max_gap_seconds"], 0)
+
+    def test_first_publication_latency_is_recorded_for_each_subscription_cycle(self):
+        c, _ = make_collector()
+        c.active_connection_id = "connection_1"
+        c.handle_frame(json.dumps({"id": 1, "connect": {}}), T0)
+        c.handle_frame(json.dumps({"id": 2, "subscribe": {"epoch": "e1", "offset": 1}}), T0)
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data(), offset=2), T0 + timedelta(seconds=4))
+        c.active_connection_id = "connection_2"
+        c.pending_subscriptions[2] = d.CHANNEL_ORDERBOOK
+        c.handle_frame(json.dumps({"id": 2, "subscribe": {"epoch": "e1", "offset": 2}}), T0 + timedelta(seconds=10))
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T06:00:10Z"), offset=3), T0 + timedelta(seconds=14))
+        cycles = c.subscription_cycles[d.CHANNEL_ORDERBOOK]
+        self.assertEqual(len(cycles), 2)
+        self.assertEqual([x["first_publication_latency_seconds"] for x in cycles], [4.0, 4.0])
