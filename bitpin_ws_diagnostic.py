@@ -195,9 +195,13 @@ class Collector:
         self.max_heartbeat_gap = 0.0
         self.connection_index = 0
         self.active_connection_id = None
+        self.connection_active = False
+        self.connection_ack_at = {}
+        self.connection_ended_at = {}
         self.heartbeat_by_connection = {}
         self.first_publication_at = {}
         self.subscription_ack_at = {}
+        self.live_publication_counts = {}
         self.first_publication_latency_seconds = {}
         self.publication_hashes = {}
         self.duplicate_hash_conflicts = 0
@@ -311,10 +315,28 @@ class Collector:
             self._offset_issue(channel, "subscription acknowledgement has no integer offset")
             return
         previous = self.offset_state.get(channel)
-        if not self.recovery_mode or previous is None:
+        if previous is None:
             self.offset_state[channel] = {"epoch": epoch, "last_offset": offset,
                                           "expected_offset": offset + 1,
                                           "continuity_verified": True}
+            self.last_offsets[channel] = offset
+            return
+        if not self.recovery_mode:
+            # A plain transport reconnect is not a recovery handshake. Preserve
+            # continuity only when the server cursor is unchanged at the new ack.
+            continuity = bool(previous.get("continuity_verified", True))
+            if epoch != previous.get("epoch"):
+                self._offset_issue(channel, "epoch changed across transport reconnect",
+                                   {"old_epoch": previous.get("epoch"), "new_epoch": epoch})
+                continuity = False
+            if offset != previous.get("last_offset"):
+                self._offset_issue(channel, "server cursor moved across transport reconnect without replay",
+                                   {"previous_offset": previous.get("last_offset"),
+                                    "subscription_offset": offset})
+                continuity = False
+            self.offset_state[channel] = {"epoch": epoch, "last_offset": offset,
+                                          "expected_offset": offset + 1,
+                                          "continuity_verified": continuity}
             self.last_offsets[channel] = offset
             return
         if epoch != previous["epoch"]:
@@ -421,7 +443,9 @@ class Collector:
             self.pong_sent += 1
             connection_id = self.active_connection_id or "unknown"
             heartbeat = self.heartbeat_by_connection.setdefault(connection_id, {
-                "count": 0, "max_gap_seconds": 0.0, "last_at": None})
+                "count": 0, "max_gap_seconds": 0.0, "last_at": None, "first_at": None})
+            if heartbeat["first_at"] is None:
+                heartbeat["first_at"] = received_at
             if heartbeat["last_at"] is not None:
                 gap = (received_at - heartbeat["last_at"]).total_seconds()
                 heartbeat["max_gap_seconds"] = max(heartbeat["max_gap_seconds"], gap)
@@ -437,6 +461,8 @@ class Collector:
             return replies
         if payload.get("id") == 1 and "connect" in payload:
             self.connect_ack = True
+            self.connection_active = True
+            self.connection_ack_at[self.active_connection_id or "unknown"] = received_at
             body = payload["connect"] if isinstance(payload["connect"], dict) else {}
             self.connect_info = {k: body.get(k) for k in ("ping", "pong", "version", "expires")
                                  if k in body}
@@ -521,6 +547,7 @@ class Collector:
                     return  # raw frame remains logged; duplicate is not processed twice
                 self.publication_hashes[identity] = content_hash
                 self.seen_publication_ids.add(identity)
+            self.live_publication_counts[channel] = self.live_publication_counts.get(channel, 0) + 1
             if channel in CHANNELS:
                 cycles = self.subscription_cycles.setdefault(channel, [])
                 if cycles and cycles[-1].get("first_publication_at_utc") is None:
@@ -742,9 +769,64 @@ def recovery_verdict(collector, channel=CHANNEL_ORDERBOOK):
         return "NO", ["channel offset/epoch validation reported an issue"]
     return "YES", []
 
+def recovery_detail(collector, channel=CHANNEL_ORDERBOOK):
+    """Distinguish a real replay from a successful recovery with nothing to replay."""
+    status, reasons = recovery_verdict(collector, channel)
+    if status != "YES":
+        return "NO", reasons, None
+    evidence = collector.recovery_evidence.get(channel, {})
+    count = evidence.get("recovered_publication_count")
+    if count is None:
+        count = len(collector.recovery_publications.get(channel, []) or [])
+    if count > 0:
+        return "YES_REPLAYED", [], "recovered publications were returned and offset-checked"
+    sent = (collector.recovery_positions or {}).get(channel, {}).get("offset")
+    result = collector.recovery_results.get(channel, {})
+    same_cursor = (isinstance(result, dict) and sent is not None
+                   and result.get("offset") == sent
+                   and evidence.get("epoch_before") == evidence.get("epoch_after")
+                   and evidence.get("missed_count") == 0)
+    if same_cursor:
+        return "YES_NOTHING_MISSED", [], "server reported no missed publications; no replay was exercised"
+    return "NO", ["recovered=true without publications, but cursor/epoch evidence is incomplete"], None
+
+
+def orderbook_no_publication_evidence(collector, finished):
+    """Summarize subscription-cursor evidence when no live orderbook push arrived."""
+    history = collector.subscription_history.get(CHANNEL_ORDERBOOK, [])
+    offsets = [x.get("offset") for x in history if isinstance(x, dict)]
+    epochs = [x.get("epoch") for x in history if isinstance(x, dict)]
+    first_ack = None
+    cycles = collector.subscription_cycles.get(CHANNEL_ORDERBOOK, [])
+    if cycles:
+        first_ack = parse_iso_utc(cycles[0].get("subscription_ack_at_utc"))
+    replayed = bool(collector.recovery_publications.get(CHANNEL_ORDERBOOK))
+    unchanged = None
+    if len(history) >= 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in offsets):
+        unchanged = len(set(offsets)) == 1 and len(set(epochs)) == 1 and not replayed
+    return {
+        "orderbook_publications_received": collector.orderbook_publication_count,
+        "first_subscription_ack_at_utc": iso(first_ack),
+        "seconds_from_first_subscription_ack_to_report_end": (
+            round((finished - first_ack).total_seconds(), 3) if first_ack else None),
+        "subscription_ack_offsets": offsets,
+        "subscription_ack_epochs": epochs,
+        "server_offset_unchanged_across_subscription_acks": unchanged,
+        "meaning": ("server-side evidence that the channel published nothing between acknowledgements"
+                    if unchanged else
+                    "server offset moved or evidence is incomplete: publications may have been missed"
+                    if unchanged is False else
+                    "fewer than two subscription acknowledgements: no server-side confirmation"),
+    }
+
+
 def build_report(collector, rest_start, rest_end, started, finished, duration):
-    ob_total = len(collector.ob_pushes) + collector.ob_invalid
+    ob_total = collector.orderbook_publication_count
     collector.finished_at = finished
+    no_ob = ob_total == 0
+    event_points = sum(1 for item in collector.ob_pushes if item["event_time"] is not None)
+    no_event_silence = event_points < 2
+    no_ob_evidence = orderbook_no_publication_evidence(collector, finished) if no_ob else None
     # Include the trailing silent tail, not only gaps between two publications.
     if collector.last_ob_push_at is not None:
         trailing_gap = (finished - collector.last_ob_push_at).total_seconds()
@@ -756,6 +838,14 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
     verdict, freshness_reasons, latency, monotonic = freshness_verdict(collector)
     full_books = sum(1 for p in collector.ob_pushes if p["book"]["bids"] and p["book"]["asks"])
 
+    rest_start_vs_end = None
+    if rest_start.get("book") and rest_end.get("book"):
+        comparison = compare_books(rest_start["book"], rest_end["book"], REST_COMPARE_DEPTH)
+        rest_start_vs_end = {
+            "top20_identical": comparison["top_levels_identical"],
+            "depth_complete": comparison["depth_complete"],
+            "note": "REST start vs REST end only; this is NOT a WebSocket comparison and does not change rest_vs_websocket.status",
+        }
     reconcile = collector.rest_ws_comparison or {
         "status": "inconclusive",
         "reason": "no in-session REST/WebSocket comparison was completed",
@@ -763,12 +853,17 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
 
     recovery_by_channel = {}
     for channel in CHANNELS:
-        channel_status, channel_reasons = recovery_verdict(collector, channel)
+        channel_status, channel_reasons, channel_basis = recovery_detail(collector, channel)
         recovery_by_channel[channel] = {"recovery_verified": channel_status,
+                                        "recovery_basis": channel_basis,
                                         "reasons_if_no": channel_reasons,
                                         "requested": collector.recovery_requested.get(channel, False),
                                         "result": collector.recovery_results.get(channel)}
-    recovery_status, recovery_reasons = recovery_verdict(collector, CHANNEL_ORDERBOOK)
+    ob_recovery_detail, recovery_reasons, recovery_basis = recovery_detail(collector, CHANNEL_ORDERBOOK)
+    recovery_status = {"YES_REPLAYED": "YES", "YES_NOTHING_MISSED": "NOT_EXERCISED",
+                       "NO": "NO"}[ob_recovery_detail]
+    if ob_recovery_detail == "YES_NOTHING_MISSED":
+        recovery_reasons = ["orderbook recovery had nothing to replay; missed orderbook recovery was not exercised"]
     for channel in CHANNELS:
         evidence = collector.recovery_evidence.setdefault(channel, {})
         evidence.setdefault("epoch_before", (collector.recovery_positions or {}).get(channel, {}).get("epoch"))
@@ -786,6 +881,8 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
     usable_reasons = []
     if not collector.ob_pushes:
         usable_reasons.append("no orderbook pushes received")
+        if no_ob_evidence and no_ob_evidence["server_offset_unchanged_across_subscription_acks"] is False:
+            usable_reasons.append("server orderbook offset moved or recovery returned publications while no orderbook push was received")
     else:
         if any(p["problems"] for p in collector.ob_pushes):
             usable_reasons.append("some pushed books fail validity checks (see book_problems)")
@@ -840,6 +937,7 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
         "started_at_utc": iso(started),
         "finished_at_utc": iso(finished),
         "duration_seconds_requested": duration,
+        "duration_seconds_actual": round((finished - started).total_seconds(), 3),
         "rest_snapshot": {
             "start": {k: v for k, v in rest_start.items() if k != "book"},
             "end": {k: v for k, v in rest_end.items() if k != "book"},
@@ -848,6 +946,7 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
         },
         "websocket": {
             "connected": collector.connect_ack,
+            "connection_active_at_report_end": collector.connection_active,
             "transport_reconnect_attempts": collector.reconnect_attempts,
             "disconnect_events": collector.disconnects,
             "connect_info": collector.connect_info,
@@ -862,7 +961,13 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "heartbeat_semantics": "Centrifugo protocol empty-object ping answered by empty-object pong; connection liveness only, not subscription health or market-data freshness",
             "max_heartbeat_gap_seconds": round(collector.max_heartbeat_gap, 3),
             "heartbeat_by_connection": {key: {"count": value["count"],
-                "max_gap_seconds": round(value["max_gap_seconds"], 3)}
+                "max_gap_seconds": round(value["max_gap_seconds"], 3),
+                "connect_ack_to_first_ping_seconds": (
+                    round((value["first_at"] - collector.connection_ack_at[key]).total_seconds(), 3)
+                    if value.get("first_at") is not None and key in collector.connection_ack_at else None),
+                "last_ping_to_connection_end_seconds": (
+                    round((collector.connection_ended_at[key] - value["last_at"]).total_seconds(), 3)
+                    if value.get("last_at") is not None and key in collector.connection_ended_at else None)}
                 for key, value in collector.heartbeat_by_connection.items()},
             "market_liveness_by_interval": {"market_event_counts": collector.market_events,
                 "candle_update_count": collector.market_events.get("candle_update", 0),
@@ -870,7 +975,7 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
                 "note": "market events are correlated only at whole-run scope; no per-silence-window inference is made"},
             "first_publication_at_utc_by_channel": collector.first_publication_at,
             "first_publication_latency_seconds_by_channel": collector.first_publication_latency_seconds,
-            "first_publication_latency_definition": "seconds from each subscription acknowledgement to its first subsequent publication",
+            "first_publication_latency_definition": "seconds from each subscription acknowledgement to its first subsequent live push; publications embedded in a recovery subscribe reply are not counted",
             "subscription_cycles_by_channel": collector.subscription_cycles,
         },
         "messages": {
@@ -879,17 +984,23 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "orderbook_pushes_unexpected_event_name": collector.ob_wrong_event,
             "orderbook_pushes_wrong_symbol": collector.ob_wrong_symbol,
             "market_pushes": collector.market_pushes,
+            "market_pushes_scope": "live pushes only; publications embedded in recovery subscribe replies are counted separately",
+            "publications_by_channel": {c: {"live_pushes": collector.live_publication_counts.get(c, 0),
+                "recovered_publications": len(collector.recovery_publications.get(c, []) or [])} for c in CHANNELS},
             "market_events": collector.market_events,
             "other_channel_pushes": collector.other_pushes,
-            "max_orderbook_silence_seconds": round(collector.max_ob_silence, 3),
-            "max_orderbook_silence_local_receive_seconds": round(collector.max_ob_silence, 3),
-            "max_orderbook_silence_event_time_seconds": round(collector.max_ob_event_silence, 3),
-            "silence_gap_distribution": {basis: {"over_5_seconds": sum(1 for x in collector.orderbook_silence_gaps if x["basis"] == basis and x["seconds"] > 5),
+            "max_orderbook_silence_seconds": None if no_ob else round(collector.max_ob_silence, 3),
+            "max_orderbook_silence_local_receive_seconds": None if no_ob else round(collector.max_ob_silence, 3),
+            "max_orderbook_silence_event_time_seconds": None if no_event_silence else round(collector.max_ob_event_silence, 3),
+            "max_orderbook_silence_note": ("N/A: no orderbook publication was received; see orderbook_no_publication_evidence" if no_ob else None),
+            "orderbook_no_publication_evidence": no_ob_evidence,
+            "silence_gap_distribution": {basis: (None if (no_ob if basis == "local_receive_time" else no_event_silence) else
+                {"over_5_seconds": sum(1 for x in collector.orderbook_silence_gaps if x["basis"] == basis and x["seconds"] > 5),
                 "over_10_seconds": sum(1 for x in collector.orderbook_silence_gaps if x["basis"] == basis and x["seconds"] > 10),
-                "over_20_seconds": sum(1 for x in collector.orderbook_silence_gaps if x["basis"] == basis and x["seconds"] > 20)}
+                "over_20_seconds": sum(1 for x in collector.orderbook_silence_gaps if x["basis"] == basis and x["seconds"] > 20)})
                 for basis in ("local_receive_time", "event_time")},
             "silence_gaps": collector.orderbook_silence_gaps,
-            "silent_gap_over_protocol_threshold": collector.max_ob_silence > MAX_AGE_SECONDS,
+            "silent_gap_over_protocol_threshold": None if no_ob else collector.max_ob_silence > MAX_AGE_SECONDS,
             "silence_threshold_seconds": MAX_AGE_SECONDS,
             "duplicate_publications_suppressed": collector.duplicate_publications,
             "duplicate_hash_conflicts": collector.duplicate_hash_conflicts,
@@ -897,7 +1008,7 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
         },
         "interpretation": {
             "pushes_carry_full_book": (full_books == len(collector.ob_pushes)
-                                       and len(collector.ob_pushes) > 0),
+                                       if collector.ob_pushes else None),
             "pushes_with_both_sides": full_books,
             "orderbook_pushes_total": ob_total,
             "bids_arrived_sorted_all": all(p["book"]["bids_arrived_sorted"]
@@ -906,6 +1017,7 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
                                            for p in collector.ob_pushes) if collector.ob_pushes else None,
             "book_problems": problem_counts,
             "rest_vs_websocket": reconcile,
+            "rest_start_vs_rest_end": rest_start_vs_end,
             "note": "each push is compared as a whole book; no incremental-delta format was "
                     "observed or assumed",
         },
@@ -916,6 +1028,7 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "event_time_non_decreasing": monotonic,
             "receive_minus_event_time_seconds": latency,
             "channel_offsets_seen": len(collector.pub_offsets),
+            "continuity_basis_by_channel": {c: ("publication_offsets_checked" if collector.live_publication_counts.get(c, 0) > 0 else "no_publications_received_cursor_only") for c in CHANNELS},
             "duplicate_publications_suppressed": collector.duplicate_publications,
             "publications_without_offset": collector.publications_without_offset,
             "exactly_once_scope": "local duplicate suppression by channel/epoch/offset; does not prove upstream exactly-once delivery",
@@ -939,6 +1052,9 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "recovery_verified": recovery_status,
             "recovery_reasons_if_no": recovery_reasons,
             "recovery_verified_by_channel": {channel: value["recovery_verified"] for channel, value in recovery_by_channel.items()},
+            "recovery_basis": recovery_basis,
+            "recovery_status_values": "YES = replay exercised; NOT_EXERCISED = recovered=true but nothing to replay; NO = not verified",
+            "recovery_verified_by_channel": {channel: value["recovery_verified"] for channel, value in recovery_by_channel.items()},
             "intentional_disconnect_is_test_created_gap": True,
             "offset_issue_origins": collector.offset_issues,
             "offset_issues": collector.offset_issues,
@@ -946,7 +1062,7 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
         },
         "freshness_verified": "NOT_VERIFIED",
         "event_time_checks": {
-            "format_order_latency_result": "CHECKED",
+            "format_order_latency_result": "CHECKED" if collector.ob_pushes else "NOT_EVALUABLE",
             "event_time_non_decreasing": monotonic,
             "receive_minus_event_time_seconds": latency,
             "provenance": "UNVERIFIED",
@@ -960,7 +1076,8 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "exchange_sequence": [x for x in usable_reasons if "sequence" in x],
             "event_time_provenance": [x for x in usable_reasons if "event_time" in x],
             "continuity_and_recovery": [x for x in usable_reasons if "continuity" in x or "offset" in x],
-            "other_data_quality": [x for x in usable_reasons if not ("sequence" in x or "event_time" in x or "continuity" in x or "offset" in x)],
+            "no_orderbook_activity_in_window": [x for x in usable_reasons if "no orderbook pushes" in x],
+            "other_data_quality": [x for x in usable_reasons if not ("sequence" in x or "event_time" in x or "continuity" in x or "offset" in x or "no orderbook pushes" in x)],
         },
         "errors": collector.errors,
     }
@@ -1031,9 +1148,17 @@ def run_websocket(connect_fn, collector, duration, now_fn=utc_now, mono_fn=time.
         conn = connect_fn()
         collector.connection_index += 1
         collector.active_connection_id = "connection_%d" % collector.connection_index
+        collector.connection_active = True
+        collector.orderbook_connection_active = False
+        for channel in CHANNELS:
+            collector.subscribed[channel] = False
     except Exception as exc:
         collector.errors.append({"stage": "ws_connect", "detail": "%s: %s" % (type(exc).__name__, exc)})
         collector.disconnects.append({"at_utc": iso(now_fn()), "reason": "connect failed"})
+        collector.connection_active = False
+        collector.orderbook_connection_active = False
+        for channel in CHANNELS:
+            collector.subscribed[channel] = False
         return
     try:
         first = collector.connect_command()
@@ -1058,7 +1183,11 @@ def run_websocket(connect_fn, collector, duration, now_fn=utc_now, mono_fn=time.
                 conn.send(reply)
                 collector.log({"source": "ws_sent", "sent_at_utc": iso(now_fn()), "raw_frame": reply})
     finally:
+        ended = now_fn()
+        collector.connection_active = False
         collector.orderbook_connection_active = False
+        if collector.active_connection_id is not None:
+            collector.connection_ended_at[collector.active_connection_id] = ended
         try:
             conn.close()
         except Exception:
