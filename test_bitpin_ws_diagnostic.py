@@ -784,6 +784,49 @@ if __name__ == "__main__":
     unittest.main(verbosity=2)
 
 class Stage2RegressionTests(unittest.TestCase):
+    def test_aggregate_recovery_does_not_hide_market_replay(self):
+        c, _ = make_collector()
+        c.recovery_positions = {
+            d.CHANNEL_ORDERBOOK: {"epoch": "ob", "offset": 10},
+            d.CHANNEL_MARKET: {"epoch": "mkt", "offset": 20},
+        }
+        c.recovery_requested = {d.CHANNEL_ORDERBOOK: True, d.CHANNEL_MARKET: True}
+        c.recovery_results = {
+            d.CHANNEL_ORDERBOOK: {"recovered": True, "epoch": "ob", "offset": 10},
+            d.CHANNEL_MARKET: {"recovered": True, "epoch": "mkt", "offset": 20},
+        }
+        c.offset_state = {
+            d.CHANNEL_ORDERBOOK: {"continuity_verified": True},
+            d.CHANNEL_MARKET: {"continuity_verified": True},
+        }
+        c.recovery_evidence = {
+            d.CHANNEL_ORDERBOOK: {"epoch_before": "ob", "epoch_after": "ob", "missed_count": 0,
+                                  "recovered_publication_count": 0},
+            d.CHANNEL_MARKET: {"epoch_before": "mkt", "epoch_after": "mkt", "missed_count": 0,
+                               "recovered_publication_count": 1},
+        }
+        c.recovery_publications = {d.CHANNEL_ORDERBOOK: [], d.CHANNEL_MARKET: [{"offset": 21}]}
+        report = report_for(c)
+        recovery = report["recovery_test"]
+        self.assertEqual(recovery["recovery_verified"], "PARTIAL")
+        self.assertEqual(recovery["recovery_verified_by_channel"][d.CHANNEL_ORDERBOOK], "YES_NOTHING_MISSED")
+        self.assertEqual(recovery["recovery_verified_by_channel"][d.CHANNEL_MARKET], "YES_REPLAYED")
+
+    def test_trailing_silence_is_separate_from_interpublication_gaps(self):
+        c, _ = make_collector()
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data()), T0)
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data()), T0 + timedelta(seconds=10))
+        report = report_for(c, finished=T0 + timedelta(seconds=50))
+        messages = report["messages"]
+        self.assertEqual(messages["max_orderbook_interpublication_gap_seconds"], 10.0)
+        self.assertEqual(messages["trailing_orderbook_silence"]["seconds"], 40.0)
+        local_gaps = [gap for gap in messages["silence_gaps"] if gap["basis"] == "local_receive_time"]
+        self.assertEqual(len(local_gaps), 1)
+        self.assertFalse(local_gaps[0].get("trailing_tail", False))
+        self.assertEqual(messages["silence_gap_distribution"]["local_receive_time"]["over_5_seconds"], 1)
+        self.assertTrue(messages["trailing_silence_over_protocol_threshold"])
+        self.assertEqual(messages["max_orderbook_silence_seconds"], 40.0)
+
     def test_recovery_verdict_is_independent_per_channel(self):
         c, _ = make_collector()
         c.recovery_positions = {

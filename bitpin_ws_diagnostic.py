@@ -864,14 +864,30 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
     event_points = sum(1 for item in collector.ob_pushes if item["event_time"] is not None)
     no_event_silence = event_points < 2
     no_ob_evidence = orderbook_no_publication_evidence(collector, finished) if no_ob else None
-    # Include the trailing silent tail, not only gaps between two publications.
+    # Keep the final quiet tail separate from gaps between two publications.
+    # Both matter for freshness, but they answer different diagnostic questions.
+    trailing_silence = None
     if collector.last_ob_push_at is not None:
-        trailing_gap = (finished - collector.last_ob_push_at).total_seconds()
-        collector.max_ob_silence = max(collector.max_ob_silence, trailing_gap)
-        if trailing_gap > 0:
-            collector.orderbook_silence_gaps.append({"basis": "local_receive_time",
-                "seconds": trailing_gap, "start_utc": iso(collector.last_ob_push_at),
-                "end_utc": iso(finished), "trailing_tail": True})
+        trailing_gap = max(0.0, (finished - collector.last_ob_push_at).total_seconds())
+        trailing_silence = {
+            "basis": "local_receive_time",
+            "seconds": round(trailing_gap, 6),
+            "start_utc": iso(collector.last_ob_push_at),
+            "end_utc": iso(finished),
+            "over_protocol_threshold": trailing_gap > MAX_AGE_SECONDS,
+        }
+    interpublication_gaps = [
+        gap for gap in collector.orderbook_silence_gaps
+        if gap.get("basis") == "local_receive_time"
+    ]
+    max_interpublication_gap = max(
+        (gap["seconds"] for gap in interpublication_gaps), default=None
+    )
+    trailing_gap_value = trailing_silence["seconds"] if trailing_silence else None
+    overall_max_silence = max(
+        [value for value in (max_interpublication_gap, trailing_gap_value) if value is not None],
+        default=None,
+    )
     verdict, freshness_reasons, latency, monotonic = freshness_verdict(collector)
     full_books = sum(1 for p in collector.ob_pushes if p["book"]["bids"] and p["book"]["asks"])
 
@@ -896,11 +912,34 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
                                         "reasons_if_no": channel_reasons,
                                         "requested": collector.recovery_requested.get(channel, False),
                                         "result": collector.recovery_results.get(channel)}
-    ob_recovery_detail, recovery_reasons, recovery_basis = recovery_detail(collector, CHANNEL_ORDERBOOK)
-    recovery_status = {"YES_REPLAYED": "YES", "YES_NOTHING_MISSED": "NOT_EXERCISED",
-                       "NO": "NO"}[ob_recovery_detail]
-    if ob_recovery_detail == "YES_NOTHING_MISSED":
-        recovery_reasons = ["orderbook recovery had nothing to replay; missed orderbook recovery was not exercised"]
+    channel_recovery_statuses = {
+        channel: value["recovery_verified"] for channel, value in recovery_by_channel.items()
+    }
+    status_values = list(channel_recovery_statuses.values())
+    # Aggregate status must not hide a successful replay on one channel merely
+    # because another channel had no publications to replay.
+    if status_values and all(value == "YES_REPLAYED" for value in status_values):
+        recovery_status = "YES"
+    elif any(value == "YES_REPLAYED" for value in status_values):
+        recovery_status = "PARTIAL"
+    elif status_values and all(value == "YES_NOTHING_MISSED" for value in status_values):
+        recovery_status = "NOT_EXERCISED"
+    elif any(value in ("YES_NOTHING_MISSED", "YES_REPLAYED") for value in status_values):
+        recovery_status = "PARTIAL"
+    else:
+        recovery_status = "NO"
+    recovery_reasons = []
+    for channel, details in recovery_by_channel.items():
+        channel_status = details["recovery_verified"]
+        if channel_status == "YES_NOTHING_MISSED":
+            recovery_reasons.append(
+                f"{channel}: server confirmed no missed publications; replay was not exercised"
+            )
+        elif channel_status == "NO":
+            recovery_reasons.extend(
+                f"{channel}: {reason}" for reason in details["reasons_if_no"]
+            )
+    recovery_basis = "per-channel recovery results; aggregate status does not imply every channel replayed"
     for channel in CHANNELS:
         evidence = collector.recovery_evidence.setdefault(channel, {})
         evidence.setdefault("epoch_before", (collector.recovery_positions or {}).get(channel, {}).get("epoch"))
@@ -1026,10 +1065,18 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
                 "recovered_publications": len(collector.recovery_publications.get(c, []) or [])} for c in CHANNELS},
             "market_events": collector.market_events,
             "other_channel_pushes": collector.other_pushes,
-            "max_orderbook_silence_seconds": None if no_ob else round(collector.max_ob_silence, 3),
-            "max_orderbook_silence_local_receive_seconds": None if no_ob else round(collector.max_ob_silence, 3),
+            "max_orderbook_silence_seconds": None if no_ob else round(overall_max_silence, 3),
+            "max_orderbook_silence_local_receive_seconds": None if no_ob else round(overall_max_silence, 3),
+            "max_orderbook_interpublication_gap_seconds": (
+                None if no_ob or max_interpublication_gap is None else round(max_interpublication_gap, 3)
+            ),
+            "trailing_orderbook_silence": trailing_silence,
             "max_orderbook_silence_event_time_seconds": None if no_event_silence else round(collector.max_ob_event_silence, 3),
-            "max_orderbook_silence_note": ("N/A: no orderbook publication was received; see orderbook_no_publication_evidence" if no_ob else None),
+            "max_orderbook_silence_note": (
+                "overall max includes the separate trailing tail; inter-publication gaps exclude it"
+                if not no_ob else
+                "N/A: no orderbook publication was received; see orderbook_no_publication_evidence"
+            ),
             "orderbook_no_publication_evidence": no_ob_evidence,
             "silence_gap_distribution": {basis: (None if (no_ob if basis == "local_receive_time" else no_event_silence) else
                 {"over_5_seconds": sum(1 for x in collector.orderbook_silence_gaps if x["basis"] == basis and x["seconds"] > 5),
@@ -1037,7 +1084,19 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
                 "over_20_seconds": sum(1 for x in collector.orderbook_silence_gaps if x["basis"] == basis and x["seconds"] > 20)})
                 for basis in ("local_receive_time", "event_time")},
             "silence_gaps": collector.orderbook_silence_gaps,
-            "silent_gap_over_protocol_threshold": None if no_ob else collector.max_ob_silence > MAX_AGE_SECONDS,
+            "interpublication_gap_count": len(interpublication_gaps),
+            "interpublication_gap_over_protocol_threshold": (
+                None if no_ob else any(gap["seconds"] > MAX_AGE_SECONDS for gap in interpublication_gaps)
+            ),
+            "trailing_silence_over_protocol_threshold": (
+                None if no_ob else bool(trailing_silence and trailing_silence["over_protocol_threshold"])
+            ),
+            "silent_gap_over_protocol_threshold": (
+                None if no_ob else bool(
+                    any(gap["seconds"] > MAX_AGE_SECONDS for gap in interpublication_gaps)
+                    or (trailing_silence and trailing_silence["over_protocol_threshold"])
+                )
+            ),
             "silence_threshold_seconds": MAX_AGE_SECONDS,
             "duplicate_publications_suppressed": collector.duplicate_publications,
             "duplicate_hash_conflicts": collector.duplicate_hash_conflicts,
@@ -1101,10 +1160,13 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "last_channel_offsets": collector.last_offsets,
             "recovery_verified": recovery_status,
             "recovery_reasons_if_no": recovery_reasons,
-            "recovery_verified_by_channel": {channel: value["recovery_verified"] for channel, value in recovery_by_channel.items()},
+            "recovery_verified_by_channel": channel_recovery_statuses,
             "recovery_basis": recovery_basis,
-            "recovery_status_values": "YES = replay exercised; NOT_EXERCISED = recovered=true but nothing to replay; NO = not verified",
-            "recovery_verified_by_channel": {channel: value["recovery_verified"] for channel, value in recovery_by_channel.items()},
+            "recovery_status_values": (
+                "YES = every tested channel replayed publications; PARTIAL = at least one channel "
+                "replayed but another did not, or channel outcomes are mixed; NOT_EXERCISED = all "
+                "channels confirmed recovered=true with nothing to replay; NO = no channel recovery verified"
+            ),
             "intentional_disconnect_is_test_created_gap": True,
             "offset_issue_origins": collector.offset_issues,
             "offset_issues": collector.offset_issues,
@@ -1398,12 +1460,20 @@ def main():
     })
     print("DUPLICATES SUPPRESSED:", report["messages"]["duplicate_publications_suppressed"])
     print("TRANSPORT RECONNECT ATTEMPTS:", report["websocket"]["transport_reconnect_attempts"])
-    print("MAX ORDERBOOK SILENCE (s):", report["messages"]["max_orderbook_silence_seconds"],
+    print("FIRST PUBLICATION LATENCY (s):",
+          report["websocket"]["first_publication_latency_seconds_by_channel"])
+    print("ORDERBOOK INTERPUBLICATION MAX GAP (s):",
+          report["messages"]["max_orderbook_interpublication_gap_seconds"])
+    print("ORDERBOOK TRAILING SILENCE (s):",
+          (report["messages"]["trailing_orderbook_silence"] or {}).get("seconds"))
+    print("MAX ORDERBOOK SILENCE INCLUDING TRAILING (s):",
+          report["messages"]["max_orderbook_silence_seconds"],
           "| OVER 30s:", report["messages"]["silent_gap_over_protocol_threshold"])
     print("EVENT_TIME PROVENANCE:", report["freshness_verified"], report["freshness_reasons_if_no"])
     print("REST/WEBSOCKET COMPARISON:", report["interpretation"]["rest_vs_websocket"].get("status"),
           report["interpretation"]["rest_vs_websocket"].get("reason"))
     print("RECOVERY VERIFIED:", report["recovery_test"]["recovery_verified"],
+          report["recovery_test"]["recovery_verified_by_channel"],
           report["recovery_test"]["recovery_reasons_if_no"])
     print("ARBITRAGE DATA USABLE:", report["arbitrage_data_usable"],
           report["arbitrage_data_usable_reasons_if_no"])
