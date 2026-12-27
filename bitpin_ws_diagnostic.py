@@ -46,7 +46,9 @@ RECOVERY_TEST_SECONDS = 60
 REQUIRED_LEVELS = 5          # protocol v1.6 section 5: top five levels
 MAX_AGE_SECONDS = 30.0       # protocol v1.6 section 3: order-book age <= 30 s
 SKEW_TOLERANCE_SECONDS = 5.0  # protocol v1.6 section 3: event-time clock-skew guard
-REST_WS_MAX_RECEIVE_SKEW_SECONDS = 2.0  # local receive-time comparison window; not exchange-time proof
+REST_WS_MAX_RECEIVE_SKEW_SECONDS = 2.0  # fixed lookback Lambda; reported before live execution
+REST_STATE_LOOKBACK_SECONDS = 2.0
+REST_COMPARE_DEPTH = 20          # reconciliation only; protocol v1.6 depth rules are unchanged
 REST_RECONCILE_INTERVAL_SECONDS = 60.0
 SEQUENCE_KEYS = {"sequence", "seq", "sequence_id", "update_id", "nonce", "version"}
 
@@ -144,7 +146,11 @@ def compare_books(a, b, depth=REQUIRED_LEVELS):
     top_a_bids, top_b_bids = a["bids"][:depth], b["bids"][:depth]
     top_a_asks, top_b_asks = a["asks"][:depth], b["asks"][:depth]
     return {
-        "top_levels_identical": top_a_bids == top_b_bids and top_a_asks == top_b_asks,
+        "top_levels_identical": (len(top_a_bids) >= depth and len(top_b_bids) >= depth
+                                 and len(top_a_asks) >= depth and len(top_b_asks) >= depth
+                                 and top_a_bids == top_b_bids and top_a_asks == top_b_asks),
+        "depth_complete": (len(top_a_bids) >= depth and len(top_b_bids) >= depth
+                           and len(top_a_asks) >= depth and len(top_b_asks) >= depth),
         "best_bid_a": str(a["bids"][0][0]) if a["bids"] else None,
         "best_bid_b": str(b["bids"][0][0]) if b["bids"] else None,
         "best_ask_a": str(a["asks"][0][0]) if a["asks"] else None,
@@ -229,6 +235,16 @@ class Collector:
         self.sequence_candidates = []
         self.last_ob_push_at = None
         self.max_ob_silence = 0.0
+        self.max_ob_event_silence = 0.0
+        self.last_ob_event_time = None
+        self.orderbook_silence_gaps = []
+        self.orderbook_connection_active = False
+        self.recovery_evidence = {}
+        self.recovery_started_at = None
+        self.intentional_disconnect_started_at = None
+        self.market_event_times = {}
+        self.heartbeat_times_by_connection = {}
+        self.subscription_cycles = {channel: [] for channel in CHANNELS}
         self.started_at = None
         self.finished_at = None
         self._book_lock = threading.RLock()
@@ -274,7 +290,8 @@ class Collector:
         return positions
 
     def _offset_issue(self, channel, reason, details=None):
-        item = {"channel": channel, "reason": reason}
+        item = {"channel": channel, "reason": reason,
+                "gap_origin": "test_created_intentional_disconnect" if self.recovery_mode else "observed_stream"}
         if details is not None:
             item["details"] = details
         self.offset_issues.append(item)
@@ -317,6 +334,7 @@ class Collector:
         self.recovery_publications[channel] = pubs
         expected = previous["last_offset"] + 1
         last = previous["last_offset"]
+        recovered_offsets = []
         for index, publication in enumerate(pubs):
             if not isinstance(publication, dict):
                 self._offset_issue(channel, "malformed recovered publication", {"index": index})
@@ -334,13 +352,29 @@ class Collector:
                                    {"expected": expected, "actual": pub_offset})
             expected = pub_offset + 1
             last = pub_offset
-        # Observed Bitpin/Centrifugo response may retain the requested offset;
-        # the last recovered publication is the correct next cursor when present.
+            recovered_offsets.append(pub_offset)
+        # On recovered=true the reply offset is the requested cursor; recovered
+        # publications advance it. On recovered=false the reply offset is the
+        # stream top, so continue from that top while recording the missed range.
+        recovered = result.get("recovered") is True
+        response_offset = result.get("offset")
+        missed_count = 0
+        if not recovered and isinstance(response_offset, int) and not isinstance(response_offset, bool):
+            missed_count = max(0, response_offset - previous["last_offset"])
+            last = response_offset
         self.offset_state[channel] = {"epoch": epoch, "last_offset": last,
                                       "expected_offset": last + 1,
                                       "continuity_verified": previous.get("continuity_verified", True)
+                                      and recovered
                                       and not any(x["channel"] == channel for x in self.offset_issues)}
         self.last_offsets[channel] = last
+        self.recovery_evidence.setdefault(channel, {}).update({
+            "epoch_before": previous.get("epoch"), "epoch_after": epoch,
+            "sent_offset": (self.recovery_positions or {}).get(channel, {}).get("offset"),
+            "recovered": recovered, "recovered_publication_count": len(recovered_offsets),
+            "recovered_publication_offsets": recovered_offsets,
+            "response_offset": response_offset, "missed_count": missed_count,
+            "first_subsequent_push_offset": None})
 
     def _check_publication_offset(self, channel, pub):
         if not isinstance(pub, dict) or "offset" not in pub:
@@ -394,6 +428,7 @@ class Collector:
                 self.max_heartbeat_gap = max(self.max_heartbeat_gap, gap)
             heartbeat["count"] += 1
             heartbeat["last_at"] = received_at
+            self.heartbeat_times_by_connection.setdefault(connection_id, []).append(received_at)
             self.last_heartbeat_at = received_at
             replies.append("{}")
             return replies
@@ -423,7 +458,14 @@ class Collector:
             channel = self.pending_subscriptions.pop(command_id, CHANNELS[command_id - 2])
             result = payload["subscribe"] if isinstance(payload["subscribe"], dict) else {}
             self.subscribed[channel] = True
+            if channel == CHANNEL_ORDERBOOK:
+                self.orderbook_connection_active = True
             self.subscription_ack_at[channel] = received_at
+            self.subscription_cycles.setdefault(channel, []).append({
+                "connection_id": self.active_connection_id,
+                "subscription_ack_at_utc": iso(received_at),
+                "first_publication_at_utc": None,
+                "first_publication_latency_seconds": None})
             self.subscribe_results[channel] = result
             self.subscription_history.setdefault(channel, []).append(result)
             if self.recovery_mode:
@@ -454,6 +496,10 @@ class Collector:
         if isinstance(pub, dict) and "offset" in pub:
             self.pub_offsets.append(pub["offset"])
         if channel in CHANNELS:
+            if self.recovery_mode and channel in self.recovery_evidence:
+                evidence = self.recovery_evidence[channel]
+                if evidence.get("first_subsequent_push_offset") is None and isinstance(pub, dict):
+                    evidence["first_subsequent_push_offset"] = pub.get("offset")
             if not isinstance(pub, dict) or "offset" not in pub:
                 self.publications_without_offset += 1
             else:
@@ -475,28 +521,41 @@ class Collector:
                     return  # raw frame remains logged; duplicate is not processed twice
                 self.publication_hashes[identity] = content_hash
                 self.seen_publication_ids.add(identity)
-            if channel in CHANNELS and channel not in self.first_publication_at:
-                self.first_publication_at[channel] = iso(received_at)
-                ack_at = self.subscription_ack_at.get(channel)
-                if ack_at is not None:
-                    self.first_publication_latency_seconds[channel] = round(
-                        (received_at - ack_at).total_seconds(), 6)
+            if channel in CHANNELS:
+                cycles = self.subscription_cycles.setdefault(channel, [])
+                if cycles and cycles[-1].get("first_publication_at_utc") is None:
+                    ack_text = cycles[-1].get("subscription_ack_at_utc")
+                    ack_at = parse_iso_utc(ack_text)
+                    cycles[-1]["first_publication_at_utc"] = iso(received_at)
+                    cycles[-1]["first_publication_latency_seconds"] = round(
+                        (received_at - ack_at).total_seconds(), 6) if ack_at else None
+                if channel not in self.first_publication_at:
+                    self.first_publication_at[channel] = iso(received_at)
+                    ack_at = self.subscription_ack_at.get(channel)
+                    if ack_at is not None:
+                        self.first_publication_latency_seconds[channel] = round(
+                            (received_at - ack_at).total_seconds(), 6)
             self._check_publication_offset(channel, pub)
         if channel == CHANNEL_ORDERBOOK:
             with self._book_lock:
                 self.orderbook_publication_count += 1
-                self._on_orderbook(data, received_at)
+                self._on_orderbook(data, received_at, pub)
         elif channel == CHANNEL_MARKET:
             self.market_pushes += 1
             event = data.get("event") if isinstance(data, dict) else None
             self.market_events[str(event)] = self.market_events.get(str(event), 0) + 1
+            if isinstance(data, dict):
+                self.market_event_times.setdefault(str(event), []).append(received_at)
         else:
             self.other_pushes += 1
 
-    def _on_orderbook(self, data, received_at):
+    def _on_orderbook(self, data, received_at, publication=None):
         if self.last_ob_push_at is not None:
-            self.max_ob_silence = max(self.max_ob_silence,
-                                      (received_at - self.last_ob_push_at).total_seconds())
+            gap = (received_at - self.last_ob_push_at).total_seconds()
+            self.max_ob_silence = max(self.max_ob_silence, gap)
+            self.orderbook_silence_gaps.append({"basis": "local_receive_time", "seconds": gap,
+                                                "start_utc": iso(self.last_ob_push_at),
+                                                "end_utc": iso(received_at)})
         self.last_ob_push_at = received_at
         if not isinstance(data, dict):
             self.ob_invalid += 1
@@ -515,8 +574,20 @@ class Collector:
             self.ob_invalid += 1
             return
         event_time = parse_iso_utc(data.get("event_time"))
+        if event_time is not None and self.last_ob_event_time is not None:
+            event_gap = (event_time - self.last_ob_event_time).total_seconds()
+            if event_gap >= 0:
+                self.max_ob_event_silence = max(self.max_ob_event_silence, event_gap)
+                self.orderbook_silence_gaps.append({"basis": "event_time", "seconds": event_gap,
+                                                    "start_utc": iso(self.last_ob_event_time),
+                                                    "end_utc": iso(event_time)})
+        if event_time is not None:
+            self.last_ob_event_time = event_time
         self.ob_pushes.append({
             "received_at": received_at,
+            "offset": publication.get("offset") if isinstance(publication, dict) else None,
+            "epoch": publication.get("epoch") if isinstance(publication, dict) else None,
+            "connection_id": self.active_connection_id,
             "event_time_raw": data.get("event_time"),
             "event_time": event_time,
             "book": book,
@@ -527,71 +598,102 @@ class Collector:
 
 
 def perform_rest_ws_comparison(collector, fetch_fn,
-                               max_receive_skew=REST_WS_MAX_RECEIVE_SKEW_SECONDS):
-    """Reconcile REST against the last pre-request WS book plus books during the request.
-
-    Local receive times bound candidate selection; this is not an atomic exchange-time proof.
-    """
+                               lookback_seconds=REST_STATE_LOOKBACK_SECONDS):
+    """Compare REST with WS states whose event_time validity interval overlaps the REST window."""
     before = collector.snapshot_orderbook_state()
     rest = fetch_fn()
     after = collector.snapshot_orderbook_state()
-    during = after["valid_pushes"][before["valid_push_count"]:]
-    candidates = ([before["latest_valid_push"]] if before["latest_valid_push"] else []) + during
+    request_started = parse_iso_utc(rest.get("request_started_at_utc"))
+    rest_received = parse_iso_utc(rest.get("received_at_utc"))
     result = {
         "status": "inconclusive", "reason": None,
-        "max_local_receive_skew_seconds": max_receive_skew,
+        "lookback_lambda_seconds": lookback_seconds,
         "rest_request_started_at_utc": rest.get("request_started_at_utc"),
         "rest_received_at_utc": rest.get("received_at_utc"),
         "websocket_publication_count_before": before["publication_count"],
         "websocket_publication_count_after": after["publication_count"],
         "websocket_publications_during_rest_request": after["publication_count"] - before["publication_count"],
-        "comparison_depth": REQUIRED_LEVELS,
-        "candidate_count": len(candidates), "candidate_results": [],
+        "comparison_depth": REST_COMPARE_DEPTH, "candidate_count": 0,
+        "candidate_results": [], "matched_state_index": None,
+        "matched_offset": None,
+        "rest_delay_from_request_start_until_superseded_seconds": None,
         "rest_level_counts": {"bids": rest.get("bids"), "asks": rest.get("asks")},
-        "synchronization_limit": ("REST server snapshot time is unavailable; candidates are selected "
-                                   "using local receive times, not an atomic exchange-time comparison"),
+        "validity_basis": "event_time until next publication event_time; event_time provenance remains unverified",
     }
+    if not before["subscribed"] or not after["subscribed"] or not collector.orderbook_connection_active:
+        result["status"] = "uncomparable"
+        result["reason"] = "WebSocket connection/subscription was not active through final REST comparison"
+        return result
     if not rest.get("ok") or rest.get("book") is None:
         result["reason"] = "REST request or orderbook validation failed"
-        return result
-    if not before["subscribed"] or not after["subscribed"]:
-        result["reason"] = "WebSocket orderbook subscription was not confirmed throughout comparison"
         return result
     if rest.get("problems"):
         result["reason"] = "REST orderbook failed structural validity checks"
         return result
-    rest_received = parse_iso_utc(rest.get("received_at_utc"))
-    request_started = parse_iso_utc(rest.get("request_started_at_utc"))
-    if rest_received is None:
-        result["reason"] = "REST local receive timestamp is missing or invalid"
+    if len(rest["book"]["bids"]) < REST_COMPARE_DEPTH or len(rest["book"]["asks"]) < REST_COMPARE_DEPTH:
+        result["reason"] = "REST snapshot does not contain 20 levels on both sides"
         return result
+    if request_started is None or rest_received is None:
+        result["reason"] = "REST request start/receive timestamp missing or invalid"
+        return result
+    window_start = request_started - __import__("datetime").timedelta(seconds=lookback_seconds)
+    window_end = rest_received
+    # Preserve publication arrival order: validity ends at the next publication,
+    # not at the next timestamp after sorting (which could hide time reversals).
+    pushes = [p for p in after["valid_pushes"] if p.get("event_time") is not None]
     eligible = []
-    for candidate in candidates:
-        if candidate.get("problems"):
+    for index, candidate in enumerate(pushes):
+        valid_start = candidate["event_time"]
+        valid_end = pushes[index + 1]["event_time"] if index + 1 < len(pushes) else None
+        overlaps = (valid_start <= window_end
+                    and (valid_end is None or (valid_end > valid_start and valid_end > window_start)))
+        if not overlaps or candidate.get("problems"):
             continue
-        delta = abs((rest_received - candidate["received_at"]).total_seconds())
-        if delta <= max_receive_skew:
-            eligible.append((candidate, delta))
+        next_received = pushes[index + 1]["received_at"] if index + 1 < len(pushes) else None
+        superseded = valid_end
+        delay_bounds = None
+        if superseded is not None:
+            low = (superseded - request_started).total_seconds()
+            high = (superseded - window_start).total_seconds()
+            delay_bounds = {"lower_seconds": round(low, 6), "upper_seconds": round(high, 6)}
+        eligible.append((candidate, valid_start, valid_end, delay_bounds, next_received))
     if not eligible:
-        result["reason"] = "REST and WebSocket candidate receive times exceed the comparison window"
+        result["reason"] = "no WebSocket event_time validity interval overlapped the bounded REST request window"
         return result
-    for index, (candidate, delta) in enumerate(eligible):
-        comparison = compare_books(rest["book"], candidate["book"], REQUIRED_LEVELS)
-        result["candidate_results"].append({"candidate_index": index,
+    for index, (candidate, valid_start, valid_end, delay_bounds, next_received) in enumerate(eligible):
+        comparison = compare_books(rest["book"], candidate["book"], REST_COMPARE_DEPTH)
+        result["candidate_results"].append({
+            "state_index": index, "offset": candidate.get("offset"),
             "websocket_received_at_utc": iso(candidate["received_at"]),
-            "local_receive_time_delta_seconds": round(delta, 6),
+            "valid_from_event_time_utc": iso(valid_start),
+            "valid_until_event_time_utc": iso(valid_end),
+            "superseded_received_at_utc": iso(next_received),
+            "rest_delay_from_request_start_until_superseded_seconds": delay_bounds,
             "top_levels_identical": comparison["top_levels_identical"],
             "comparison": comparison})
-    match = next((x for x in result["candidate_results"] if x["top_levels_identical"]), None)
-    result["status"] = "match" if match else "different"
-    result["reason"] = ("REST top levels matched at least one bounded WebSocket candidate" if match
-                        else "REST top levels differed from every bounded WebSocket candidate")
-    result["matched_candidate_index"] = match["candidate_index"] if match else None
-    result["comparison"] = match["comparison"] if match else result["candidate_results"][-1]["comparison"]
+    matches = [x for x in result["candidate_results"] if x["top_levels_identical"]]
+    result["candidate_count"] = len(result["candidate_results"])
+    if matches:
+        result["comparison"] = matches[0]["comparison"]
+        result["status"] = "indistinguishable" if len(matches) > 1 else "match"
+        result["reason"] = ("multiple validity states have identical top-20 books" if len(matches) > 1
+                            else "REST top-20 matched one overlapping WebSocket validity state")
+        result["matched_state_index"] = matches[0]["state_index"] if len(matches) == 1 else None
+        result["matched_offset"] = matches[0]["offset"] if len(matches) == 1 else None
+        result["matching_state_indices"] = [x["state_index"] for x in matches]
+        result["matching_offsets"] = [x["offset"] for x in matches]
+        result["rest_delay_from_request_start_until_superseded_seconds"] = (
+            matches[0]["rest_delay_from_request_start_until_superseded_seconds"] if len(matches) == 1 else None)
+    else:
+        result["comparison"] = result["candidate_results"][-1]["comparison"]
+        if any(not x["comparison"].get("depth_complete") for x in result["candidate_results"]):
+            result["status"] = "inconclusive"
+            result["reason"] = "one or more candidate states lack 20 levels on both sides; top-20 comparison is incomplete"
+        else:
+            result["status"] = "different"
+            result["reason"] = "REST top-20 differed from every overlapping WebSocket validity state"
     return result
 
-
-# ----------------------------------------------------------------------------- analysis
 
 def stats(values):
     if not values:
@@ -645,9 +747,12 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
     collector.finished_at = finished
     # Include the trailing silent tail, not only gaps between two publications.
     if collector.last_ob_push_at is not None:
-        collector.max_ob_silence = max(
-            collector.max_ob_silence,
-            (finished - collector.last_ob_push_at).total_seconds())
+        trailing_gap = (finished - collector.last_ob_push_at).total_seconds()
+        collector.max_ob_silence = max(collector.max_ob_silence, trailing_gap)
+        if trailing_gap > 0:
+            collector.orderbook_silence_gaps.append({"basis": "local_receive_time",
+                "seconds": trailing_gap, "start_utc": iso(collector.last_ob_push_at),
+                "end_utc": iso(finished), "trailing_tail": True})
     verdict, freshness_reasons, latency, monotonic = freshness_verdict(collector)
     full_books = sum(1 for p in collector.ob_pushes if p["book"]["bids"] and p["book"]["asks"])
 
@@ -664,6 +769,19 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
                                         "requested": collector.recovery_requested.get(channel, False),
                                         "result": collector.recovery_results.get(channel)}
     recovery_status, recovery_reasons = recovery_verdict(collector, CHANNEL_ORDERBOOK)
+    for channel in CHANNELS:
+        evidence = collector.recovery_evidence.setdefault(channel, {})
+        evidence.setdefault("epoch_before", (collector.recovery_positions or {}).get(channel, {}).get("epoch"))
+        evidence.setdefault("sent_offset", (collector.recovery_positions or {}).get(channel, {}).get("offset"))
+        evidence.setdefault("epoch_after", collector.recovery_results.get(channel, {}).get("epoch")
+                            if isinstance(collector.recovery_results.get(channel), dict) else None)
+        evidence.setdefault("recovered", collector.recovery_results.get(channel, {}).get("recovered")
+                            if isinstance(collector.recovery_results.get(channel), dict) else None)
+        evidence.setdefault("recovered_publication_count", len(collector.recovery_publications.get(channel, [])))
+        evidence.setdefault("recovered_publication_offsets", [p.get("offset") for p in collector.recovery_publications.get(channel, []) if isinstance(p, dict)])
+        evidence.setdefault("first_subsequent_push_offset", None)
+        evidence.setdefault("missed_count", None)
+        recovery_by_channel[channel]["evidence"] = evidence
 
     usable_reasons = []
     if not collector.ob_pushes:
@@ -688,6 +806,20 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
     for p in collector.ob_pushes:
         for problem in p["problems"]:
             problem_counts[problem] = problem_counts.get(problem, 0) + 1
+
+    for gap in collector.orderbook_silence_gaps:
+        if gap.get("basis") != "local_receive_time":
+            continue
+        gap_start = parse_iso_utc(gap.get("start_utc"))
+        gap_end = parse_iso_utc(gap.get("end_utc"))
+        if gap_start is None or gap_end is None:
+            continue
+        gap["liveness_evidence_same_interval"] = {
+            "heartbeat_count_by_connection": {connection_id: sum(1 for t in times if gap_start <= t <= gap_end)
+                for connection_id, times in collector.heartbeat_times_by_connection.items()},
+            "candle_update_count": sum(1 for t in collector.market_event_times.get("candle_update", []) if gap_start <= t <= gap_end),
+            "currency_price_update_count": sum(1 for t in collector.market_event_times.get("currency_price_update", []) if gap_start <= t <= gap_end),
+        }
 
     report = {
         "tool": "bitpin_ws_diagnostic.py",
@@ -732,8 +864,14 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "heartbeat_by_connection": {key: {"count": value["count"],
                 "max_gap_seconds": round(value["max_gap_seconds"], 3)}
                 for key, value in collector.heartbeat_by_connection.items()},
+            "market_liveness_by_interval": {"market_event_counts": collector.market_events,
+                "candle_update_count": collector.market_events.get("candle_update", 0),
+                "currency_price_update_count": collector.market_events.get("currency_price_update", 0),
+                "note": "market events are correlated only at whole-run scope; no per-silence-window inference is made"},
             "first_publication_at_utc_by_channel": collector.first_publication_at,
             "first_publication_latency_seconds_by_channel": collector.first_publication_latency_seconds,
+            "first_publication_latency_definition": "seconds from each subscription acknowledgement to its first subsequent publication",
+            "subscription_cycles_by_channel": collector.subscription_cycles,
         },
         "messages": {
             "orderbook_pushes_valid": len(collector.ob_pushes),
@@ -744,6 +882,13 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "market_events": collector.market_events,
             "other_channel_pushes": collector.other_pushes,
             "max_orderbook_silence_seconds": round(collector.max_ob_silence, 3),
+            "max_orderbook_silence_local_receive_seconds": round(collector.max_ob_silence, 3),
+            "max_orderbook_silence_event_time_seconds": round(collector.max_ob_event_silence, 3),
+            "silence_gap_distribution": {basis: {"over_5_seconds": sum(1 for x in collector.orderbook_silence_gaps if x["basis"] == basis and x["seconds"] > 5),
+                "over_10_seconds": sum(1 for x in collector.orderbook_silence_gaps if x["basis"] == basis and x["seconds"] > 10),
+                "over_20_seconds": sum(1 for x in collector.orderbook_silence_gaps if x["basis"] == basis and x["seconds"] > 20)}
+                for basis in ("local_receive_time", "event_time")},
+            "silence_gaps": collector.orderbook_silence_gaps,
             "silent_gap_over_protocol_threshold": collector.max_ob_silence > MAX_AGE_SECONDS,
             "silence_threshold_seconds": MAX_AGE_SECONDS,
             "duplicate_publications_suppressed": collector.duplicate_publications,
@@ -793,6 +938,9 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "last_channel_offsets": collector.last_offsets,
             "recovery_verified": recovery_status,
             "recovery_reasons_if_no": recovery_reasons,
+            "recovery_verified_by_channel": {channel: value["recovery_verified"] for channel, value in recovery_by_channel.items()},
+            "intentional_disconnect_is_test_created_gap": True,
+            "offset_issue_origins": collector.offset_issues,
             "offset_issues": collector.offset_issues,
             "note": "recovered=true is the positive server acknowledgement; channel offsets are Centrifugo positions, not exchange sequence numbers."
         },
@@ -808,6 +956,12 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
         "freshness_scope": "event_time provenance is undocumented; heartbeat proves connection liveness only",
         "arbitrage_data_usable": usable,
         "arbitrage_data_usable_reasons_if_no": usable_reasons,
+        "arbitrage_data_usable_reason_groups": {
+            "exchange_sequence": [x for x in usable_reasons if "sequence" in x],
+            "event_time_provenance": [x for x in usable_reasons if "event_time" in x],
+            "continuity_and_recovery": [x for x in usable_reasons if "continuity" in x or "offset" in x],
+            "other_data_quality": [x for x in usable_reasons if not ("sequence" in x or "event_time" in x or "continuity" in x or "offset" in x)],
+        },
         "errors": collector.errors,
     }
     return report
@@ -849,7 +1003,10 @@ def fetch_rest_snapshot(url, log, now_fn=utc_now, opener=urllib.request.urlopen)
     log({"source": "rest", "request_started_at_utc": summary["request_started_at_utc"],
          "received_at_utc": iso(received),
          "request_duration_seconds": summary["request_duration_seconds"],
-         "http_status": summary["http_status"], "raw_body": body})
+         "http_status": summary["http_status"],
+         "http_date_header": summary.get("http_date_header"),
+         "response_headers": dict(headers) if hasattr(headers, "items") else {},
+         "raw_body": body})
     try:
         data = json.loads(body)
     except json.JSONDecodeError as exc:
@@ -901,6 +1058,7 @@ def run_websocket(connect_fn, collector, duration, now_fn=utc_now, mono_fn=time.
                 conn.send(reply)
                 collector.log({"source": "ws_sent", "sent_at_utc": iso(now_fn()), "raw_frame": reply})
     finally:
+        collector.orderbook_connection_active = False
         try:
             conn.close()
         except Exception:
@@ -947,9 +1105,11 @@ def run_websocket_with_recovery(connect_fn, collector, initial_duration, recover
     collector.recovery_mode = True
     for channel in CHANNELS:
         collector.subscribed[channel] = False
+    collector.intentional_disconnect_started_at = now_fn()
     collector.log({"source": "recovery_test", "event": "intentional_disconnect_complete",
-                   "at_utc": iso(now_fn()), "disconnect_gap_seconds": disconnect_gap,
-                   "positions": positions})
+                   "at_utc": iso(collector.intentional_disconnect_started_at),
+                   "recovery_session": True, "gap_origin": "test_created_intentional_disconnect",
+                   "disconnect_gap_seconds": disconnect_gap, "positions": positions})
     sleep_fn(disconnect_gap)
     run_websocket(connect_fn, collector, recovery_duration, now_fn=now_fn, mono_fn=mono_fn)
 
@@ -989,6 +1149,8 @@ def main():
     print("BITPIN PUBLIC REST + WEBSOCKET DIAGNOSTIC")
     print("MODE: READ ONLY | TRADING: DISABLED | API KEY: NOT USED")
     print("TIME UTC:", iso(started))
+    print("REST RECONCILIATION: top-%d levels | fixed Lambda lookback: %.3fs | interval: %.0fs" %
+          (REST_COMPARE_DEPTH, REST_STATE_LOOKBACK_SECONDS, REST_RECONCILE_INTERVAL_SECONDS))
 
     rest_url = REST_BASE + REST_ORDERBOOK_PATH
     rest_start = fetch_rest_snapshot(rest_url, log)
@@ -1029,9 +1191,11 @@ def main():
     collector.recovery_mode = True
     for channel in CHANNELS:
         collector.subscribed[channel] = False
+    collector.intentional_disconnect_started_at = utc_now()
     collector.log({"source": "recovery_test", "event": "intentional_disconnect_complete",
-                   "at_utc": iso(utc_now()), "disconnect_gap_seconds": RECOVERY_GAP_SECONDS,
-                   "positions": positions})
+                   "at_utc": iso(collector.intentional_disconnect_started_at),
+                   "recovery_session": True, "gap_origin": "test_created_intentional_disconnect",
+                   "disconnect_gap_seconds": RECOVERY_GAP_SECONDS, "positions": positions})
     time.sleep(RECOVERY_GAP_SECONDS)
     run_websocket(live_connect, collector, RECOVERY_TEST_SECONDS)
 
