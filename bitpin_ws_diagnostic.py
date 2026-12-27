@@ -680,6 +680,7 @@ def perform_rest_ws_comparison(collector, fetch_fn,
         "comparison_depth": REST_COMPARE_DEPTH, "candidate_count": 0,
         "candidate_results": [], "matched_state_index": None,
         "matched_offset": None,
+        "equivalence_class_offsets": None,
         "rest_delay_from_request_start_until_superseded_seconds": None,
         "rest_level_counts": {"bids": rest.get("bids"), "asks": rest.get("asks")},
         "validity_basis": "event_time until next publication event_time; event_time provenance remains unverified",
@@ -739,9 +740,28 @@ def perform_rest_ws_comparison(collector, fetch_fn,
     result["candidate_count"] = len(result["candidate_results"])
     if matches:
         result["comparison"] = matches[0]["comparison"]
-        result["status"] = "indistinguishable" if len(matches) > 1 else "match"
-        result["reason"] = ("multiple validity states have identical top-20 books" if len(matches) > 1
-                            else "REST top-20 matched one overlapping WebSocket validity state")
+        # Several overlapping states can match. If their COMPLETE books (every level and side
+        # this tool holds) are identical, they are one equivalence class: REST equals all of
+        # them, so the match is unambiguous even though the exact state cannot be named.
+        equivalent = False
+        if len(matches) > 1:
+            first_book = eligible[matches[0]["state_index"]][0]["book"]
+            equivalent = all(
+                eligible[x["state_index"]][0]["book"]["bids"] == first_book["bids"]
+                and eligible[x["state_index"]][0]["book"]["asks"] == first_book["asks"]
+                for x in matches[1:])
+        if len(matches) > 1 and equivalent:
+            result["status"] = "match"
+            result["reason"] = ("REST top-20 matched consecutive WebSocket validity states whose "
+                                "complete books are identical (one equivalence class)")
+            result["equivalence_class_offsets"] = [x["offset"] for x in matches]
+        elif len(matches) > 1:
+            result["status"] = "indistinguishable"
+            result["reason"] = ("multiple validity states have identical top-20 books "
+                                "but differ in deeper levels")
+        else:
+            result["status"] = "match"
+            result["reason"] = "REST top-20 matched one overlapping WebSocket validity state"
         result["matched_state_index"] = matches[0]["state_index"] if len(matches) == 1 else None
         result["matched_offset"] = matches[0]["offset"] if len(matches) == 1 else None
         result["matching_state_indices"] = [x["state_index"] for x in matches]

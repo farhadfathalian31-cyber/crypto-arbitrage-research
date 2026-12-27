@@ -412,15 +412,76 @@ class RestWebSocketReconciliation(unittest.TestCase):
         result = d.perform_rest_ws_comparison(c, lambda: self.rest_result())
         self.assertEqual(result["status"], "uncomparable")
 
-    def test_multiple_identical_validity_candidates_are_indistinguishable(self):
+    def _two_states(self, ws_bids_a, ws_bids_b, ws_asks_a=None, ws_asks_b=None):
         c, _ = make_collector()
         c.subscribed[d.CHANNEL_ORDERBOOK] = True
         c.orderbook_connection_active = True
-        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T05:59:59.000Z", b=bids(n=20), a=asks(n=20)), offset=20), T0)
-        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T06:00:00.100Z", b=bids(n=20), a=asks(n=20)), offset=21), T0 + timedelta(milliseconds=100))
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T05:59:59.000Z", b=ws_bids_a,
+                       a=ws_asks_a or asks(n=20)), offset=20), T0)
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T06:00:00.100Z", b=ws_bids_b,
+                       a=ws_asks_b or ws_asks_a or asks(n=20)), offset=21), T0 + timedelta(milliseconds=100))
+        return c
+
+    def test_consecutive_states_with_identical_complete_books_are_one_equivalence_class(self):
+        c = self._two_states(bids(n=20), bids(n=20))
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result(received_at=T0 + timedelta(milliseconds=500)))
+        self.assertEqual(result["status"], "match")
+        self.assertEqual(result["equivalence_class_offsets"], [20, 21])
+        self.assertEqual(result["matching_offsets"], [20, 21])
+        self.assertEqual(result["matching_state_indices"], [0, 1])
+        self.assertIsNone(result["matched_offset"])
+        self.assertIsNone(result["matched_state_index"])
+        self.assertIsNone(result["rest_delay_from_request_start_until_superseded_seconds"])
+        self.assertIn("equivalence class", result["reason"])
+
+    def test_top20_identical_but_deeper_levels_differ_stays_indistinguishable(self):
+        deep_a = bids(n=30)
+        deep_b = [list(level) for level in bids(n=30)]
+        deep_b[24][1] = "999"                       # level 25 differs, top 20 identical
+        c = self._two_states(deep_a, deep_b)
         result = d.perform_rest_ws_comparison(c, lambda: self.rest_result(received_at=T0 + timedelta(milliseconds=500)))
         self.assertEqual(result["status"], "indistinguishable")
         self.assertEqual(result["matching_offsets"], [20, 21])
+        self.assertIsNone(result["equivalence_class_offsets"])
+        self.assertIn("deeper levels", result["reason"])
+
+    def test_asks_side_deeper_difference_also_stays_indistinguishable(self):
+        deep_a = asks(n=30)
+        deep_b = [list(level) for level in asks(n=30)]
+        deep_b[22][1] = "999"
+        c = self._two_states(bids(n=20), bids(n=20), deep_a, deep_b)
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result(received_at=T0 + timedelta(milliseconds=500)))
+        self.assertEqual(result["status"], "indistinguishable")
+
+    def test_non_matching_state_does_not_prevent_equivalence_class_match(self):
+        c, _ = make_collector()
+        c.subscribed[d.CHANNEL_ORDERBOOK] = True
+        c.orderbook_connection_active = True
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T05:59:58.000Z", b=bids(top=290600, n=20),
+                       a=asks(n=20)), offset=19), T0)
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T05:59:59.000Z", b=bids(n=20),
+                       a=asks(n=20)), offset=20), T0 + timedelta(milliseconds=10))
+        c.handle_frame(push_frame(d.CHANNEL_ORDERBOOK, ob_data("2026-12-26T06:00:00.100Z", b=bids(n=20),
+                       a=asks(n=20)), offset=21), T0 + timedelta(milliseconds=100))
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result(received_at=T0 + timedelta(milliseconds=500)))
+        self.assertEqual(result["status"], "match")
+        self.assertEqual(result["equivalence_class_offsets"], [20, 21])
+        self.assertEqual(result["candidate_count"], 3)
+
+    def test_single_match_has_no_equivalence_class(self):
+        c = self.make_ready_collector()
+        result = d.perform_rest_ws_comparison(c, lambda: self.rest_result())
+        self.assertEqual(result["status"], "match")
+        self.assertIsNone(result["equivalence_class_offsets"])
+        self.assertEqual(result["matched_offset"], 9)
+
+    def test_different_status_is_unchanged_by_equivalence_rule(self):
+        c = self._two_states(bids(n=20), bids(n=20))
+        changed = d.normalize_book(bids(top=290600, n=20), asks(n=20))
+        result = d.perform_rest_ws_comparison(
+            c, lambda: self.rest_result(changed, received_at=T0 + timedelta(milliseconds=500)))
+        self.assertEqual(result["status"], "different")
+        self.assertIsNone(result["equivalence_class_offsets"])
 
     def test_incomplete_top_twenty_depth_is_not_reported_as_different(self):
         c = self.make_ready_collector()
