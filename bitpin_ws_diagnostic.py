@@ -232,6 +232,15 @@ class Collector:
         self.market_pushes = 0
         self.market_events = {}
         self.other_pushes = 0
+        # Raw Centrifugo envelope diagnostics: distinguish no server push from
+        # a push that arrived in an unexpected/incomplete shape.
+        self.protocol_push_frames = 0
+        self.push_frames_by_channel = {}
+        self.push_frames_missing_channel = 0
+        self.push_frames_missing_pub = 0
+        self.publications_missing_data = 0
+        self.publication_data_types = {}
+        self.publication_data_keys_by_channel = {}
         self.pub_offsets = []                # Centrifugo channel offsets (not exchange sequence)
         self.seen_publication_ids = set()    # local exactly-once guard per channel/epoch/offset
         self.duplicate_publications = 0
@@ -476,6 +485,7 @@ class Collector:
                 replies.append(self.subscribe_command(channel, command_id, position))
             return replies
         if "push" in payload and isinstance(payload["push"], dict):
+            self._record_push_envelope(payload["push"])
             self._on_push(payload["push"], received_at)
             return replies
         if "subscribe" in payload and (payload.get("id") in self.pending_subscriptions
@@ -514,6 +524,33 @@ class Collector:
                 self.recovery_results[channel] = {"error": payload["error"]}
         else:
             self.errors.append({"stage": "command_%s" % command_id, "detail": payload["error"]})
+
+    def _record_push_envelope(self, push):
+        """Record protocol envelope shape without interpreting unknown payloads."""
+        self.protocol_push_frames += 1
+        channel = push.get("channel")
+        if not isinstance(channel, str) or not channel:
+            self.push_frames_missing_channel += 1
+            channel_key = "<missing>"
+        else:
+            channel_key = channel
+        self.push_frames_by_channel[channel_key] = self.push_frames_by_channel.get(channel_key, 0) + 1
+        pub = push.get("pub")
+        if not isinstance(pub, dict):
+            self.push_frames_missing_pub += 1
+            return
+        if "data" not in pub:
+            self.publications_missing_data += 1
+            data_type = "<missing>"
+        else:
+            data = pub.get("data")
+            data_type = type(data).__name__
+            if isinstance(data, dict):
+                keys = sorted(str(key) for key in data.keys())
+                by_channel = self.publication_data_keys_by_channel.setdefault(channel_key, {})
+                signature = ",".join(keys[:40])
+                by_channel[signature] = by_channel.get(signature, 0) + 1
+        self.publication_data_types[data_type] = self.publication_data_types.get(data_type, 0) + 1
 
     def _on_push(self, push, received_at):
         channel = push.get("channel")
@@ -1006,6 +1043,19 @@ def build_report(collector, rest_start, rest_end, started, finished, duration):
             "duplicate_hash_conflicts": collector.duplicate_hash_conflicts,
             "publications_without_offset": collector.publications_without_offset,
         },
+        "protocol_diagnostics": {
+            "centrifugo_push_frames_received": collector.protocol_push_frames,
+            "push_frames_by_channel": collector.push_frames_by_channel,
+            "push_frames_missing_channel": collector.push_frames_missing_channel,
+            "push_frames_missing_pub_object": collector.push_frames_missing_pub,
+            "publications_missing_data": collector.publications_missing_data,
+            "publication_data_types": collector.publication_data_types,
+            "publication_data_keys_by_channel": collector.publication_data_keys_by_channel,
+            "interpretation": "If orderbook channel count is zero, no orderbook push envelope was observed. "
+                "If orderbook envelopes exist but valid pushes are zero, inspect their data keys/types and "
+                "orderbook invalid/event/symbol counters to identify parser or payload-shape mismatch. "
+                "Bitpin documents orderbook pushes as change-driven, so zero pushes alone does not prove a parser bug.",
+        },
         "interpretation": {
             "pushes_carry_full_book": (full_books == len(collector.ob_pushes)
                                        if collector.ob_pushes else None),
@@ -1340,6 +1390,12 @@ def main():
     print("SUBSCRIPTIONS:", report["websocket"]["subscriptions"])
     print("ORDERBOOK PUSHES:", report["messages"]["orderbook_pushes_valid"],
           "| MARKET PUSHES:", report["messages"]["market_pushes"])
+    print("RAW PUSH FRAMES BY CHANNEL:", report["protocol_diagnostics"]["push_frames_by_channel"])
+    print("PUSH ENVELOPE ANOMALIES:", {
+        "missing_channel": report["protocol_diagnostics"]["push_frames_missing_channel"],
+        "missing_pub": report["protocol_diagnostics"]["push_frames_missing_pub_object"],
+        "missing_data": report["protocol_diagnostics"]["publications_missing_data"],
+    })
     print("DUPLICATES SUPPRESSED:", report["messages"]["duplicate_publications_suppressed"])
     print("TRANSPORT RECONNECT ATTEMPTS:", report["websocket"]["transport_reconnect_attempts"])
     print("MAX ORDERBOOK SILENCE (s):", report["messages"]["max_orderbook_silence_seconds"],
