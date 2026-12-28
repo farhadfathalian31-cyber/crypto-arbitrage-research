@@ -474,6 +474,637 @@ class Merge(unittest.TestCase):
             self.assertEqual(rep["pairs_total"], 12)
 
 
+class DiagnosticsFetch(unittest.TestCase):
+    class Resp(io.BytesIO):
+        status = 200
+        headers = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def http_error(self, code, body, headers):
+        import email.message
+        msg = email.message.Message()
+        for k, v in headers.items():
+            msg[k] = v
+        return urllib.error.HTTPError("https://example.invalid/x", code, "err", msg, io.BytesIO(body))
+
+    def test_error_body_capped_at_500_bytes_and_headers_recorded(self):
+        err = self.http_error(403, b"X" * 2000, {"Server": "cloudflare", "CF-RAY": "abc-FRA", "Date": "d", "Via": "1.1 v", "Retry-After": "30"})
+
+        def opener(req, timeout=0):
+            raise err
+        rec = m.fetch_one("nobitex", "https://example.invalid/x", opener=opener)
+        self.assertEqual(rec["http"], 403)
+        self.assertFalse(rec["ok"])
+        self.assertEqual(len(rec["error_body"].encode()), 500)
+        self.assertEqual(rec["response_headers"], {"Server": "cloudflare", "Via": "1.1 v", "CF-RAY": "abc-FRA", "Date": "d", "Retry-After": "30"})
+        self.assertEqual(rec["retry_after"], "30")
+        self.assertIsNotNone(rec["duration"])
+
+    def test_missing_headers_and_body_are_null_not_empty(self):
+        err = self.http_error(502, b"", {"Server": "nginx"})
+
+        def opener(req, timeout=0):
+            raise err
+        rec = m.fetch_one("nobitex", "https://example.invalid/x", opener=opener)
+        self.assertEqual(rec["response_headers"]["Server"], "nginx")
+        for k in ("Via", "CF-RAY", "Date", "Retry-After"):
+            self.assertIsNone(rec["response_headers"][k], k)
+        self.assertEqual(rec["error_body"], "")  # a real, empty body is not the same as unknown
+
+    def test_unreadable_body_is_null(self):
+        class Broken(urllib.error.HTTPError):
+            def read(self, *a):
+                raise OSError("connection reset")
+        err = Broken("u", 403, "x", {}, None)
+
+        def opener(req, timeout=0):
+            raise err
+        rec = m.fetch_one("nobitex", "https://example.invalid/x", opener=opener)
+        self.assertIsNone(rec["error_body"])
+        self.assertTrue(all(v is None for v in rec["response_headers"].values()))
+
+    def test_body_cut_by_bytes_not_characters(self):
+        text = "\u0627" * 400  # 2 bytes each
+        self.assertLessEqual(len(m.body_snippet(text).encode("utf-8")), 500)
+        self.assertIsNone(m.body_snippet(None))
+
+    def test_network_failure_keeps_null_http_and_response_time_recorded(self):
+        def opener(req, timeout=0):
+            raise TimeoutError("timed out")
+        rec = m.fetch_one("nobitex", "https://example.invalid/x", opener=opener)
+        self.assertIsNone(rec["http"])
+        self.assertIsNone(rec["recv_epoch"])
+        self.assertFalse(rec["ok"])
+        self.assertGreaterEqual(rec["duration"], 0)
+        self.assertTrue(rec["error"].startswith("TimeoutError"))
+
+    def test_parse_failure_stores_snippet(self):
+        def opener(req, timeout=0):
+            return self.Resp(b"<html>" + b"A" * 900)
+        rec = m.fetch_one("nobitex", "https://example.invalid/x", opener=opener)
+        self.assertFalse(rec["ok"])
+        self.assertTrue(rec["error"].startswith("PARSE"))
+        self.assertEqual(len(rec["error_body"]), 500)
+        self.assertEqual(rec["http"], 200)
+
+    def test_success_records_request_fields(self):
+        def opener(req, timeout=0):
+            r = self.Resp(json.dumps({"status": "ok", "lastUpdate": 5, "bids": [["1", "2"]], "asks": [["3", "4"]]}).encode())
+            return r
+        rec = m.fetch_one("nobitex", "https://example.invalid/x", opener=opener)
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["http"], 200)
+        self.assertIsNone(rec["error"])
+        self.assertIsNone(rec["error_body"])
+        self.assertGreaterEqual(rec["duration"], 0)
+
+
+class RunnerNetwork(unittest.TestCase):
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def test_ok_lookup(self):
+        seen = {}
+
+        def opener(req, timeout=0):
+            seen["method"] = req.get_method()
+            seen["h"] = {k.lower() for k, _ in req.header_items()}
+            return self.Resp(json.dumps({"ip": "203.0.113.7", "country": "US", "region": "Virginia", "city": "Ashburn", "org": "AS8075 Microsoft"}).encode())
+        r = m.lookup_runner_network(opener=opener)
+        self.assertEqual(r["status"], "OK")
+        self.assertEqual((r["ip"], r["country"], r["region"]), ("203.0.113.7", "US", "Virginia"))
+        self.assertEqual(seen["method"], "GET")
+        self.assertNotIn("authorization", seen["h"])
+
+    def test_failure_is_unavailable_with_nulls(self):
+        def opener(req, timeout=0):
+            raise OSError("no route")
+        r = m.lookup_runner_network(opener=opener)
+        self.assertEqual(r["status"], "UNAVAILABLE")
+        for k in ("ip", "country", "region", "city", "org"):
+            self.assertIsNone(r[k])
+
+    def test_garbage_is_unavailable(self):
+        for body in (b"not json", b"[]", b'{"country":"US"}', b'{"ip":""}', b'{"ip":5}'):
+            r = m.lookup_runner_network(opener=lambda req, timeout=0, b=body: self.Resp(b))
+            self.assertEqual(r["status"], "UNAVAILABLE", body)
+            self.assertIsNone(r["ip"])
+
+    def test_missing_region_stays_null(self):
+        r = m.lookup_runner_network(opener=lambda req, timeout=0: self.Resp(b'{"ip":"198.51.100.1"}'))
+        self.assertEqual(r["status"], "OK")
+        self.assertIsNone(r["region"])
+        self.assertIsNone(r["country"])
+
+    def test_want_runner_network(self):
+        import os
+        old = os.environ.get("GITHUB_ACTIONS")
+        try:
+            os.environ.pop("GITHUB_ACTIONS", None)
+            self.assertFalse(m.want_runner_network("auto"))
+            os.environ["GITHUB_ACTIONS"] = "true"
+            self.assertTrue(m.want_runner_network("auto"))
+            self.assertFalse(m.want_runner_network("no"))
+            os.environ.pop("GITHUB_ACTIONS", None)
+            self.assertTrue(m.want_runner_network("yes"))
+        finally:
+            if old is None:
+                os.environ.pop("GITHUB_ACTIONS", None)
+            else:
+                os.environ["GITHUB_ACTIONS"] = old
+
+    def run_collect(self, mode):
+        calls = []
+
+        def ip_lookup():
+            calls.append(1)
+            return {"status": "OK", "ip": "203.0.113.%d" % len(calls)}
+
+        def fetch(name, url):
+            rec = {"ok": True, "http": 200, "error": None, "recv_epoch": T0, "retry_after": None}
+            rec.update(book(289900, 290000))
+            if name == "nobitex":
+                rec["last_update_ms"] = T0 * 1000
+            return rec
+        st = {"t": 0.0}
+
+        def sleeper(s):
+            st["t"] += s
+        with tempfile.TemporaryDirectory() as d:
+            out = str(Path(d) / "x.jsonl")
+            args = type("A", (), {"out": out, "duration_seconds": 20.0, "interval": 5.0, "record_runner_network": mode})()
+            m.collect(args, fetcher=fetch, sleeper=sleeper, clock=lambda: st["t"], ip_lookup=ip_lookup)
+            return json.loads(Path(out + ".meta.json").read_text()), len(calls)
+
+    def test_collect_records_start_and_end_network(self):
+        meta, n = self.run_collect("yes")
+        self.assertEqual(n, 2)
+        self.assertEqual(meta["runner_network_start"]["ip"], "203.0.113.1")
+        self.assertEqual(meta["runner_network_end"]["ip"], "203.0.113.2")
+        self.assertTrue(meta["runner_network_recorded"])
+
+    def test_collect_no_lookup_when_off(self):
+        meta, n = self.run_collect("no")
+        self.assertEqual(n, 0)
+        self.assertIsNone(meta["runner_network_start"])
+        self.assertIsNone(meta["runner_network_end"])
+        self.assertFalse(meta["runner_network_recorded"])
+
+    def test_analyze_reads_network_from_meta(self):
+        rows = edge_rows(6, 3000)
+        with tempfile.TemporaryDirectory() as d:
+            inp = Path(d) / "s.jsonl"
+            inp.write_text("\n".join(json.dumps(r) for r in rows))
+            Path(str(inp) + ".meta.json").write_text(json.dumps({"runner_network_recorded": True,
+                "runner_network_start": {"status": "OK", "ip": "203.0.113.9"}, "runner_network_end": None}))
+            rep = m.analyze(EndToEnd().make_args(d, [str(inp)]))
+            self.assertEqual(rep["runner_network"]["s.jsonl.meta.json"]["start"]["ip"], "203.0.113.9")
+            self.assertIsNone(rep["runner_network"]["s.jsonl.meta.json"]["end"])
+
+    def test_analyze_without_meta_is_null_not_guess(self):
+        rows = edge_rows(6, 3000)
+        with tempfile.TemporaryDirectory() as d:
+            inp = Path(d) / "s.jsonl"
+            inp.write_text("\n".join(json.dumps(r) for r in rows))
+            rep = m.analyze(EndToEnd().make_args(d, [str(inp)]))
+            info = rep["runner_network"]["s.jsonl.meta.json"]
+            self.assertIsNone(info["start"])
+            self.assertIn("UNAVAILABLE", info["status"])
+
+
+def err_rec(code, t, dur=0.2, body="blocked"):
+    return {"ok": False, "http": code, "error": ("HTTP %s" % code) if code else "TimeoutError: x", "recv_epoch": t if code else None,
+            "request_epoch": t, "duration": dur, "error_body": body if code else None,
+            "response_headers": {"Server": "x", "Via": None, "CF-RAY": None, "Date": None, "Retry-After": None}}
+
+
+class Stats(unittest.TestCase):
+    def test_empty_is_null_not_zero(self):
+        s = m.exchange_stats([])
+        self.assertEqual(s["requests"], 0)
+        self.assertIsNone(s["success_rate"])
+        self.assertIsNone(s["response_time_median_s"])
+        self.assertIsNone(s["response_time_p95_s"])
+        self.assertIsNone(s["response_time_max_s"])
+
+    def test_counts_and_times(self):
+        ok = [dict(row(1, T0, 1, 2, 3, 4)["bitpin"], duration=d) for d in (0.1, 0.3, 0.5)]
+        bad = [err_rec(403, T0), err_rec(403, T0), err_rec(502, T0), err_rec(418, T0), err_rec(None, T0)]
+        s = m.exchange_stats(ok + bad)
+        self.assertEqual((s["requests"], s["successes"], s["errors"]), (8, 3, 5))
+        self.assertEqual((s["errors_403"], s["errors_502"], s["errors_other_http"], s["errors_no_http_response"]), (2, 1, 1, 1))
+        self.assertAlmostEqual(s["success_rate"], 3 / 8)
+        self.assertAlmostEqual(s["response_time_median_s"], 0.3)  # failures do not enter response time
+        self.assertEqual(s["response_time_max_s"], 0.5)
+
+    def test_all_failed_has_null_times(self):
+        s = m.exchange_stats([err_rec(403, T0)])
+        self.assertEqual(s["success_rate"], 0.0)
+        self.assertIsNone(s["response_time_median_s"])
+
+    def make_two_hour_rows(self):
+        base = (int(T0 // 3600) + 1) * 3600.0  # start of an hour
+        rows = []
+        for i in range(240):  # 15 s steps over 1 hour
+            rows.append(row(i + 1, base + 15 * i, 289900, 290000, 290100, 290200))
+        for i in range(240):  # second hour: Nobitex blocked half of the time
+            r = row(241 + i, base + 3600 + 15 * i, 289900, 290000, 290100, 290200)
+            if i % 2 == 0:
+                r["nobitex"] = err_rec(403 if i % 4 == 0 else 502, base + 3600 + 15 * i)
+            rows.append(r)
+        return base, rows
+
+    def test_hourly_report(self):
+        base, rows = self.make_two_hour_rows()
+        pairs = m.prepare_pairs(rows, D(1), D(1))
+        hourly = m.hourly_report(rows, pairs, 15.0)
+        self.assertEqual(len(hourly), 2)
+        h1, h2 = hourly
+        self.assertEqual(h1["nobitex"]["requests"], 240)
+        self.assertEqual(h1["nobitex"]["errors"], 0)
+        self.assertEqual(h1["nobitex"]["success_rate"], 1.0)
+        self.assertEqual(h2["nobitex"]["requests"], 240)
+        self.assertEqual(h2["nobitex"]["errors_403"], 60)
+        self.assertEqual(h2["nobitex"]["errors_502"], 60)
+        self.assertEqual(h2["nobitex"]["success_rate"], 0.5)
+        self.assertEqual(h2["bitpin"]["success_rate"], 1.0)
+        self.assertEqual(h2["valid_pairs"], 120)
+        self.assertEqual(h2["pairs"], 240)
+        self.assertGreater(h1["coverage_pct"], 95)
+        self.assertAlmostEqual(h2["coverage_pct"], 50.0, delta=2.0)
+
+    def test_hour_without_valid_data_has_zero_coverage_but_null_times(self):
+        base = (int(T0 // 3600) + 1) * 3600.0
+        rows = []
+        for i in range(40):
+            r = row(i + 1, base + 15 * i, 289900, 290000, 0, 0)
+            r["nobitex"] = err_rec(403, base + 15 * i)
+            rows.append(r)
+        pairs = m.prepare_pairs(rows, D(1), D(1))
+        h = m.hourly_report(rows, pairs, 15.0)[0]
+        self.assertEqual(h["valid_pairs"], 0)
+        self.assertEqual(h["coverage_pct"], 0.0)
+        self.assertIsNone(h["nobitex"]["response_time_median_s"])
+        self.assertEqual(h["nobitex"]["success_rate"], 0.0)
+
+    def test_hourly_empty_input(self):
+        self.assertEqual(m.hourly_report([], [], 15.0), [])
+
+    def test_error_samples_distinct_and_limited(self):
+        rows = []
+        for i in range(20):
+            r = row(i + 1, T0 + i, 289900, 290000, 0, 0)
+            r["nobitex"] = err_rec(403, T0 + i, body="same")
+            rows.append(r)
+        rows[3]["nobitex"] = err_rec(502, T0 + 3, body="gateway")
+        smp = m.error_samples(rows)
+        self.assertEqual([x["http"] for x in smp["nobitex"]], [403, 502])
+        self.assertEqual(smp["bitpin"], [])
+
+
+class ErrorsAreInvalidData(unittest.TestCase):
+    def make_rows(self):
+        rows = edge_rows(12, 3000)
+        for i in (3, 4, 5, 6):
+            rows[i]["nobitex"] = err_rec(403, rows[i]["bitpin"]["recv_epoch"])
+        return rows
+
+    def test_error_pairs_invalid_and_no_prices(self):
+        pairs = m.prepare_pairs(self.make_rows(), D(1), D(1))
+        bad = [p for p in pairs if p["status"] != "OK"]
+        self.assertEqual(len(bad), 4)
+        for p in bad:
+            self.assertEqual(p["status"], "FETCH_ERROR_NOBITEX")
+            self.assertIsNone(p["nb"])
+            self.assertIsNone(p["bp"])
+
+    def test_error_run_breaks_episode_and_never_trades_on_errors(self):
+        _, rs = run(self.make_rows())
+        r = pick(rs, "prefunded_ideal", 500_000)
+        self.assertIn("FETCH_ERROR_NOBITEX", r.rej["buy_bitpin_sell_nobitex"])
+        for t in r.trades:
+            self.assertNotIn(t["entry_t"], [x["bitpin"]["recv_epoch"] for x in self.make_rows()[3:7]])
+
+    def test_samples_csv_leaves_error_rows_blank(self):
+        with tempfile.TemporaryDirectory() as d:
+            inp = Path(d) / "s.jsonl"
+            inp.write_text("\n".join(json.dumps(r) for r in self.make_rows()))
+            m.analyze(EndToEnd().make_args(d, [str(inp)]))
+            import csv as _csv
+            with open(Path(d) / "out" / "samples.csv", encoding="utf-8", newline="") as fh:
+                rows = list(_csv.DictReader(fh))
+            bad = [r for r in rows if r["status"] == "FETCH_ERROR_NOBITEX"]
+            self.assertEqual(len(bad), 4)
+            for r in bad:
+                for col in ("bitpin_bid", "bitpin_ask", "nobitex_bid", "nobitex_ask", "edge_buy_bitpin_sell_nobitex_pct"):
+                    self.assertEqual(r[col], "", col)  # null, not 0
+
+    def test_all_blocked_run_still_writes_hourly_and_samples(self):
+        base = (int(T0 // 3600) + 1) * 3600.0
+        rows = []
+        for i in range(30):
+            r = row(i + 1, base + 15 * i, 289900, 290000, 0, 0)
+            r["nobitex"] = err_rec(403, base + 15 * i, body="Access denied")
+            rows.append(r)
+        with tempfile.TemporaryDirectory() as d:
+            inp = Path(d) / "s.jsonl"
+            inp.write_text("\n".join(json.dumps(r) for r in rows))
+            rep = m.analyze(EndToEnd().make_args(d, [str(inp)]))
+            self.assertIn("fatal", rep)
+            self.assertEqual(rep["hourly"][0]["nobitex"]["errors_403"], 30)
+            self.assertEqual(rep["hourly"][0]["valid_pairs"], 0)
+            self.assertIsNone(rep["hourly"][0]["nobitex"]["response_time_median_s"])
+            md = (Path(d) / "out" / "report.md").read_text()
+            self.assertIn("Access denied", md)
+            self.assertIn("N/A", md)
+            self.assertTrue((Path(d) / "out" / "hourly.csv").exists())
+            self.assertNotIn("scenarios", rep)
+
+    def test_hourly_csv_nulls_are_blank(self):
+        base, rows = Stats().make_two_hour_rows()
+        for r in rows[:40]:
+            r["nobitex"] = err_rec(403, r["bitpin"]["recv_epoch"])
+        with tempfile.TemporaryDirectory() as d:
+            inp = Path(d) / "s.jsonl"
+            inp.write_text("\n".join(json.dumps(r) for r in rows))
+            m.analyze(EndToEnd().make_args(d, [str(inp)]))
+            import csv as _csv
+            with open(Path(d) / "out" / "hourly.csv", encoding="utf-8", newline="") as fh:
+                out = list(_csv.DictReader(fh))
+            self.assertEqual(len(out), 2)
+            self.assertEqual(out[0]["nobitex_errors_403"], "40")
+            self.assertEqual(out[0]["bitpin_requests"], "240")
+
+    def test_hourly_markdown_na(self):
+        hourly = m.hourly_report(*self._pairs(), 15.0)
+        md = "\n".join(m.render_hourly_markdown(hourly))
+        self.assertIn("N/A", md)
+
+    def _pairs(self):
+        rows = []
+        for i in range(10):
+            r = row(i + 1, T0 + 15 * i, 289900, 290000, 0, 0)
+            r["nobitex"] = err_rec(403, T0 + 15 * i)
+            rows.append(r)
+        return rows, m.prepare_pairs(rows, D(1), D(1))
+
+
+class LatencySplit(unittest.TestCase):
+    def test_three_separate_latency_families(self):
+        ok = [dict(row(1, T0, 1, 2, 3, 4)["bitpin"], duration=d) for d in (0.1, 0.3, 0.5)]
+        bad = [err_rec(403, T0, dur=0.05), err_rec(502, T0, dur=0.07), err_rec(None, T0, dur=15.0)]
+        s = m.exchange_stats(ok + bad)
+        self.assertAlmostEqual(s["response_time_median_s"], 0.3)  # successful responses only
+        self.assertEqual(s["response_time_max_s"], 0.5)
+        self.assertAlmostEqual(s["http_response_time_median_s"], 0.1)  # [0.05, 0.07, 0.1, 0.3, 0.5]
+        self.assertEqual(s["http_response_time_max_s"], 0.5)  # the 15 s timeout is NOT latency
+        self.assertEqual(s["time_to_failure_no_http_median_s"], 15.0)
+        self.assertEqual(s["time_to_failure_no_http_max_s"], 15.0)
+        self.assertEqual(s["errors_no_http_response"], 1)
+
+    def test_timeouts_never_enter_http_latency(self):
+        s = m.exchange_stats([err_rec(None, T0, dur=15.0), err_rec(None, T0, dur=15.0)])
+        self.assertIsNone(s["http_response_time_median_s"])
+        self.assertIsNone(s["http_response_time_p95_s"])
+        self.assertIsNone(s["response_time_median_s"])
+        self.assertEqual(s["time_to_failure_no_http_median_s"], 15.0)
+        self.assertEqual(s["errors_no_http_response"], 2)
+
+    def test_no_failures_means_null_time_to_failure(self):
+        ok = [dict(row(1, T0, 1, 2, 3, 4)["bitpin"], duration=0.2)]
+        s = m.exchange_stats(ok)
+        self.assertIsNone(s["time_to_failure_no_http_median_s"])
+        self.assertEqual(s["errors_no_http_response"], 0)
+
+    def test_only_403_has_http_latency_but_no_success_latency(self):
+        s = m.exchange_stats([err_rec(403, T0, dur=0.1), err_rec(403, T0, dur=0.3)])
+        self.assertIsNone(s["response_time_median_s"])
+        self.assertAlmostEqual(s["http_response_time_median_s"], 0.2)
+        self.assertEqual(s["errors_403"], 2)
+
+    def test_parse_error_is_http_response_with_latency(self):
+        rec = {"ok": False, "http": 200, "error": "PARSE: x", "duration": 0.4, "recv_epoch": T0, "request_epoch": T0}
+        s = m.exchange_stats([rec])
+        self.assertEqual(s["errors_parse"], 1)
+        self.assertEqual(s["errors_other_http"], 0)
+        self.assertEqual(s["errors_no_http_response"], 0)
+        self.assertAlmostEqual(s["http_response_time_median_s"], 0.4)
+
+    def test_hourly_and_markdown_use_the_split(self):
+        base = (int(T0 // 3600) + 1) * 3600.0
+        rows = []
+        for i in range(10):
+            r = row(i + 1, base + 15 * i, 289900, 290000, 290100, 290200)
+            if i % 2:
+                r["nobitex"] = err_rec(403, base + 15 * i, dur=0.05)
+            else:
+                r["nobitex"]["duration"] = 0.4
+            rows.append(r)
+        pairs = m.prepare_pairs(rows, D(1), D(1))
+        h = m.hourly_report(rows, pairs, 15.0)[0]
+        self.assertIsNotNone(h["nobitex"]["http_response_time_median_s"])
+        self.assertLess(h["nobitex"]["http_response_time_median_s"], h["nobitex"]["response_time_median_s"])
+        cols = m.hourly_csv_rows([h])[0]
+        for k in ("nobitex_http_response_time_median_s", "nobitex_time_to_failure_no_http_median_s", "nobitex_errors_no_http_response"):
+            self.assertIn(k, cols)
+            self.assertIn(k, m.HOURLY_FIELDS)
+        md = "\n".join(m.render_hourly_markdown([h]) + m.render_fetch_markdown({"stats": {"nobitex": h["nobitex"]}}))
+        self.assertIn("ALL HTTP responses", md)
+        self.assertIn("time-to-failure", md)
+
+
+def timeout_rec(t):
+    return {"ok": False, "http": None, "error": "TimeoutError: x", "recv_epoch": None, "request_epoch": t,
+            "duration": 15.0, "error_body": None, "response_headers": {}}
+
+
+class NoResponseSamples(unittest.TestCase):
+    def rows_with_double_timeout(self, idx=(4, 5), n=10):
+        rows = edge_rows(n, 3000)
+        for i in idx:
+            t = rows[i]["bitpin"]["recv_epoch"]
+            rows[i]["bitpin"] = timeout_rec(t)
+            rows[i]["nobitex"] = timeout_rec(t)
+        return rows
+
+    def test_sample_keeps_its_position_in_time(self):
+        rows = self.rows_with_double_timeout()
+        pairs = m.prepare_pairs(rows, D(1), D(1))
+        self.assertEqual([p["seq"] for p in pairs], list(range(1, 11)))
+        self.assertEqual([p["status"] for p in pairs].count("FETCH_ERROR_BITPIN"), 2)
+        self.assertEqual(pairs[4]["t"], rows[4]["bitpin"]["request_epoch"])
+        self.assertTrue(all(p["t"] is not None for p in pairs))
+
+    def test_never_valid_and_no_prices(self):
+        for p in m.prepare_pairs(self.rows_with_double_timeout(), D(1), D(1)):
+            if p["seq"] in (5, 6):
+                self.assertNotEqual(p["status"], "OK")
+                self.assertIsNone(p["bp"])
+                self.assertIsNone(p["nb"])
+
+    def test_two_consecutive_failures_split_the_episode_at_the_right_place(self):
+        _, rs = run(self.rows_with_double_timeout())
+        r = pick(rs, "prefunded_ideal", 500_000)
+        d = "buy_bitpin_sell_nobitex"
+        self.assertEqual(r.rej[d].get("FETCH_ERROR_BITPIN"), 2)
+        self.assertEqual([e["n_positive"] for e in r.episodes], [4, 4])
+        self.assertEqual(r.episodes[0]["outcome"], "TRADED")
+        self.assertEqual(r.episodes[1]["outcome"], "REARM_COOLDOWN")
+
+    def test_failed_sample_is_not_a_trade_entry(self):
+        _, rs = run(self.rows_with_double_timeout())
+        failed_ts = {rows_t for rows_t in [self.rows_with_double_timeout()[i]["bitpin"]["request_epoch"] for i in (4, 5)]}
+        for r in rs:
+            for t in r.trades:
+                self.assertNotIn(t["entry_t"], failed_ts)
+
+    def test_hourly_pair_count_matches_request_count(self):
+        rows = self.rows_with_double_timeout()
+        pairs = m.prepare_pairs(rows, D(1), D(1))
+        h = m.hourly_report(rows, pairs, 15.0)[0]
+        self.assertEqual(h["pairs"], 10)
+        self.assertEqual(h["bitpin"]["requests"], 10)
+        self.assertEqual(h["valid_pairs"], 8)
+        self.assertEqual(h["bitpin"]["errors_no_http_response"], 2)
+
+    def test_coverage_counts_invalid_intervals(self):
+        pairs = m.prepare_pairs(self.rows_with_double_timeout(), D(1), D(1))
+        cov = m.calculate_coverage(pairs, 15.0)
+        self.assertGreater(cov["invalid_intervals"], 0)
+        self.assertLess(cov["coverage_pct"], 100.0)
+        self.assertEqual(cov["gap_count"], 0)  # positions are real, so this is invalid data, not a hole
+
+    def test_partial_failure_time_uses_both_sides(self):
+        rows = edge_rows(3, 3000)
+        rows[1]["nobitex"] = timeout_rec(rows[1]["bitpin"]["recv_epoch"] + 10.0)
+        p = m.prepare_pairs(rows, D(1), D(1))[1]
+        self.assertEqual(p["status"], "FETCH_ERROR_NOBITEX")
+        self.assertAlmostEqual(p["t"], rows[1]["bitpin"]["recv_epoch"] + 5.0)
+
+    def test_legacy_row_without_any_time_is_counted_not_dropped(self):
+        rows = edge_rows(5, 3000)
+        for side_name in ("bitpin", "nobitex"):
+            rows[2][side_name] = {"ok": False, "http": None, "error": "TimeoutError: old", "recv_epoch": None}
+        pairs = m.prepare_pairs(rows, D(1), D(1))
+        self.assertEqual(len(pairs), 5)
+        self.assertEqual(sum(1 for p in pairs if p["t"] is None), 1)
+        with tempfile.TemporaryDirectory() as d:
+            inp = Path(d) / "s.jsonl"
+            inp.write_text("\n".join(json.dumps(r) for r in rows))
+            rep = m.analyze(EndToEnd().make_args(d, [str(inp)]))
+            self.assertEqual(rep["pairs_without_time"], 1)
+            self.assertEqual(rep["pairs_total"], 5)
+            self.assertEqual(rep["pair_status_counts"]["FETCH_ERROR_BITPIN"], 1)
+
+    def test_valid_pair_time_is_unchanged(self):
+        rows = edge_rows(3, 3000)
+        for r, p in zip(rows, m.prepare_pairs(rows, D(1), D(1))):
+            self.assertEqual(p["t"], (r["bitpin"]["recv_epoch"] + r["nobitex"]["recv_epoch"]) / 2)
+
+
+class IntervalFromMetadata(unittest.TestCase):
+    def args(self, inputs, hint=None):
+        a = EndToEnd().make_args(tempfile.gettempdir(), inputs)
+        a.interval_hint = hint
+        return a
+
+    def write(self, d, name, interval, rows=None):
+        path = Path(d) / name
+        path.write_text("\n".join(json.dumps(r) for r in (rows or edge_rows(4, 3000))))
+        if interval is not None:
+            Path(str(path) + ".meta.json").write_text(json.dumps({"interval_seconds": interval}))
+        return str(path)
+
+    def test_metadata_used(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(m.resolve_interval(self.args([self.write(d, "a.jsonl", 30.0)])), (30.0, "metadata"))
+
+    def test_explicit_hint_wins(self):
+        with tempfile.TemporaryDirectory() as d:
+            v, src = m.resolve_interval(self.args([self.write(d, "a.jsonl", 30.0)], hint=20.0))
+            self.assertEqual(v, 20.0)
+            self.assertIn("argument", src)
+
+    def test_default_when_no_or_bad_metadata(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(m.resolve_interval(self.args([self.write(d, "a.jsonl", None)])),
+                             (m.DEFAULT_INTERVAL_SECONDS, "default (no usable metadata)"))
+            for bad in (-5, 0, "30", True, None):
+                self.assertEqual(m.resolve_interval(self.args([self.write(d, "b.jsonl", bad)]))[0], m.DEFAULT_INTERVAL_SECONDS)
+            Path(str(Path(d) / "c.jsonl") + ".meta.json").write_text("{not json")
+            self.assertEqual(m.resolve_interval(self.args([str(Path(d) / "c.jsonl")]))[0], m.DEFAULT_INTERVAL_SECONDS)
+
+    def test_conflicting_chunks_use_largest_and_say_so(self):
+        with tempfile.TemporaryDirectory() as d:
+            v, src = m.resolve_interval(self.args([self.write(d, "a.jsonl", 15.0), self.write(d, "b.jsonl", 30.0)]))
+            self.assertEqual(v, 30.0)
+            self.assertIn("disagree", src)
+
+    def test_analyze_30s_run_is_fully_covered_only_with_metadata(self):
+        rows = edge_rows(20, 3000, step=30.0)
+        with tempfile.TemporaryDirectory() as d:
+            inp = self.write(d, "s.jsonl", 30.0, rows)
+            a = EndToEnd().make_args(d, [inp])
+            a.interval_hint = None
+            rep = m.analyze(a)
+            self.assertEqual(rep["interval_seconds_used"], 30.0)
+            self.assertEqual(rep["interval_source"], "metadata")
+            self.assertEqual(rep["coverage"]["gap_count"], 0)
+            self.assertAlmostEqual(rep["coverage"]["coverage_pct"], 100.0)
+            a2 = EndToEnd().make_args(d, [inp])  # explicit 15 s => the 30 s steps look like gaps
+            a2.out_dir = str(Path(d) / "out2")
+            rep2 = m.analyze(a2)
+            self.assertGreater(rep2["coverage"]["gap_count"], 0)
+
+    def test_cli_default_reads_metadata(self):
+        rows = edge_rows(10, 3000, step=30.0)
+        with tempfile.TemporaryDirectory() as d:
+            inp = self.write(d, "s.jsonl", 30.0, rows)
+            m.main(["analyze", "--input", inp, "--out-dir", str(Path(d) / "o")])
+            rep = json.loads((Path(d) / "o" / "report.json").read_text())
+            self.assertEqual(rep["interval_seconds_used"], 30.0)
+            self.assertEqual(rep["coverage"]["gap_count"], 0)
+
+    def test_collect_meta_interval_matches_effective_interval(self):
+        st = {"t": 0.0}
+
+        def sleeper(s):
+            st["t"] += s
+
+        def fetch(name, url):
+            rec = {"ok": True, "http": 200, "error": None, "recv_epoch": T0, "retry_after": None}
+            rec.update(book(289900, 290000))
+            if name == "nobitex":
+                rec["last_update_ms"] = T0 * 1000
+            return rec
+        with tempfile.TemporaryDirectory() as d:
+            out = str(Path(d) / "x.jsonl")
+            args = type("A", (), {"out": out, "duration_seconds": 30.0, "interval": 1.0})()
+            m.collect(args, fetcher=fetch, sleeper=sleeper, clock=lambda: st["t"])
+            meta = json.loads(Path(out + ".meta.json").read_text())
+            self.assertEqual(meta["interval_seconds"], m.MIN_INTERVAL_SECONDS)
+
+
+class FileHandling(unittest.TestCase):
+    def test_every_open_call_is_managed_by_with(self):
+        import ast
+        for path in (Path(m.__file__), Path(__file__)):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            managed = {id(item.context_expr) for node in ast.walk(tree) if isinstance(node, ast.With) for item in node.items}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open":
+                    self.assertIn(id(node), managed, "%s line %d: open() without with" % (path.name, node.lineno))
+
+
 class Safety(unittest.TestCase):
     def test_source_has_no_trading_or_credentials(self):
         import ast
@@ -482,9 +1113,12 @@ class Safety(unittest.TestCase):
             if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef)) and ast.get_docstring(node):
                 node.body = node.body[1:] or [ast.Pass()]
         code = ast.unparse(tree).lower().replace("'", '"')
-        for bad in ("authorization", "api_key", "apikey", "secret", "method=\"post\"", "/orders", "withdraw/", "os.environ", "getenv"):
+        for bad in ("authorization", "api_key", "apikey", "secret", "method=\"post\"", "/orders", "withdraw/", "getenv"):
             self.assertNotIn(bad, code, bad)
         self.assertIn('method="get"', code)
+        # the only environment access allowed: GITHUB_ACTIONS (decides whether the runner IP is recorded)
+        self.assertEqual(code.count("os.environ"), 1)
+        self.assertIn('os.environ.get("github_actions")', code)
 
 
 if __name__ == "__main__":

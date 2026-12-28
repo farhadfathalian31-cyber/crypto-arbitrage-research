@@ -15,6 +15,7 @@ is a labelled parameter (UNVERIFIED).
 import argparse
 import csv
 import json
+import os
 import statistics
 import sys
 import time
@@ -34,6 +35,10 @@ USER_AGENT = "ArbitrageStudy/1.0 (read-only research; public GET only)"
 MIN_INTERVAL_SECONDS = 5.0
 DEFAULT_INTERVAL_SECONDS = 15.0
 MAX_BOOK_LEVELS = 50
+MAX_ERROR_BODY_BYTES = 500
+DIAG_HEADERS = ["Server", "Via", "CF-RAY", "Date", "Retry-After"]
+# Public "what is my IP" lookup (plain GET, no credentials).  Third-party, geolocation is approximate.
+RUNNER_NETWORK_URL = "https://ipinfo.io/json"
 
 # ---- analysis constants, fixed BEFORE seeing any data -----------------------------
 BUDGETS_TOMAN = [500_000, 1_000_000, 2_000_000, 4_000_000]
@@ -110,27 +115,56 @@ def parse_exchange_body(name, body):
     return bids, asks, extra
 
 
+def pick_headers(headers):
+    """Diagnostic response headers; missing header or missing header object -> None (never a made-up value)."""
+    out = {}
+    for name in DIAG_HEADERS:
+        try:
+            value = headers.get(name) if headers is not None else None
+        except Exception:
+            value = None
+        out[name] = str(value) if value is not None else None
+    return out
+
+
+def body_snippet(raw, limit=MAX_ERROR_BODY_BYTES):
+    """At most `limit` BYTES of a response body as text; None when there is no body."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", "replace")
+    return raw[:limit].decode("utf-8", "replace")
+
+
 def fetch_one(name, url, timeout=15.0, opener=None):
     """HTTP GET only.  Never sends credentials."""
     opener = opener or urllib.request.urlopen
     started = time.time()
-    rec = {"ok": False, "http": None, "error": None, "retry_after": None,
+    rec = {"ok": False, "http": None, "error": None, "retry_after": None, "error_body": None,
+           "response_headers": pick_headers(None),
            "request_epoch": started, "recv_epoch": None, "recv_utc": None, "duration": None}
     try:
         req = urllib.request.Request(url, method="GET", headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
         with opener(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", "replace")
             rec["http"] = getattr(resp, "status", 200)
+            rec["response_headers"] = pick_headers(getattr(resp, "headers", None))
     except urllib.error.HTTPError as exc:
         rec["http"] = exc.code
         rec["error"] = "HTTP %s" % exc.code
         rec["retry_after"] = exc.headers.get("Retry-After") if exc.headers else None
+        rec["response_headers"] = pick_headers(exc.headers)
+        try:
+            rec["error_body"] = body_snippet(exc.read(MAX_ERROR_BODY_BYTES))
+        except Exception:
+            rec["error_body"] = None
         rec["recv_epoch"] = time.time()
         rec["recv_utc"] = utc_iso(rec["recv_epoch"])
         rec["duration"] = round(rec["recv_epoch"] - started, 4)
         return rec
     except Exception as exc:  # network failure, timeout, DNS, TLS ...
         rec["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
+        rec["duration"] = round(time.time() - started, 4)  # time until failure; no response was received
         return rec
     rec["recv_epoch"] = time.time()
     rec["recv_utc"] = utc_iso(rec["recv_epoch"])
@@ -139,13 +173,47 @@ def fetch_one(name, url, timeout=15.0, opener=None):
         bids, asks, extra = parse_exchange_body(name, body)
     except (ValueError, json.JSONDecodeError) as exc:
         rec["error"] = "PARSE: %s" % exc
+        rec["error_body"] = body_snippet(body)
         return rec
     rec.update(extra)
     rec["bids"], rec["asks"], rec["ok"] = bids, asks, True
     return rec
 
 
-def collect(args, fetcher=fetch_one, sleeper=time.sleep, clock=time.time):
+def lookup_runner_network(url=RUNNER_NETWORK_URL, timeout=8.0, opener=None, clock=time.time):
+    """Public egress IP/region of the machine running collect.  Plain GET, no credentials, no proxy.
+    Anything missing or unparsable is reported as UNAVAILABLE / null; nothing is guessed."""
+    opener = opener or urllib.request.urlopen
+    result = {"status": "UNAVAILABLE", "ip": None, "country": None, "region": None, "city": None, "org": None,
+              "source": url, "retrieved_utc": utc_iso(clock()),
+              "note": "third-party lookup; geolocation is approximate"}
+    try:
+        req = urllib.request.Request(url, method="GET", headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with opener(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(65536).decode("utf-8", "replace"))
+    except Exception as exc:
+        result["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+        return result
+    if not isinstance(data, dict) or not isinstance(data.get("ip"), str) or not data.get("ip"):
+        result["error"] = "no ip field in response"
+        return result
+    for key in ("ip", "country", "region", "city", "org"):
+        value = data.get(key)
+        result[key] = value if isinstance(value, str) and value else None
+    result["status"] = "OK"
+    return result
+
+
+def want_runner_network(mode):
+    """auto = only on GitHub Actions (the IP then belongs to GitHub, not to a person)."""
+    if mode == "yes":
+        return True
+    if mode == "auto":
+        return os.environ.get("GITHUB_ACTIONS") == "true"
+    return False
+
+
+def collect(args, fetcher=fetch_one, sleeper=time.sleep, clock=time.time, ip_lookup=lookup_runner_network):
     interval = max(float(args.interval), MIN_INTERVAL_SECONDS)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -153,7 +221,12 @@ def collect(args, fetcher=fetch_one, sleeper=time.sleep, clock=time.time):
             "interval_seconds": interval, "duration_seconds": args.duration_seconds,
             "bitpin_url": BITPIN_URL, "nobitex_url": NOBITEX_URL,
             "read_only": True, "credentials_used": False, "unverified": UNVERIFIED_NOTES}
-    Path(str(out) + ".meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    meta_path = Path(str(out) + ".meta.json")
+    record_net = want_runner_network(getattr(args, "record_runner_network", "no"))
+    meta["runner_network_recorded"] = record_net
+    meta["runner_network_start"] = ip_lookup() if record_net else None
+    meta["runner_network_end"] = None
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     end_at = clock() + args.duration_seconds
     seq, backoff = 0, 0.0
     next_tick = clock()
@@ -176,6 +249,10 @@ def collect(args, fetcher=fetch_one, sleeper=time.sleep, clock=time.time):
                 sleeper(min(delay, max(0.0, end_at - clock())))
             else:
                 next_tick = clock()
+    if record_net:
+        meta["runner_network_end"] = ip_lookup()
+        meta["finished_utc"] = utc_iso(clock())
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     print("collected %d samples -> %s" % (seq, out))
     return seq
 
@@ -290,7 +367,10 @@ def prepare_pairs(rows, bitpin_div, nobitex_div):
             bad = "BITPIN" if not b.get("ok") else "NOBITEX"
             p["status"] = "FETCH_ERROR_" + bad
             p["detail"] = (b if not b.get("ok") else n).get("error")
-            ts = [x.get("recv_epoch") for x in (b, n) if x.get("recv_epoch")]
+            # An invalid pair keeps its place in time: receive time when a response arrived, otherwise the
+            # request start time.  This only orders/positions the sample; it never makes it valid.
+            ts = [x.get("recv_epoch") or x.get("request_epoch") for x in (b, n)]
+            ts = [t for t in ts if t]
             p["t"] = sum(ts) / len(ts) if ts else None
             pairs.append(p)
             continue
@@ -636,13 +716,216 @@ def write_csv(path, rows, fields):
             w.writerow(row)
 
 
+# ------------------------------------------------------------ fetch diagnostics ----
+def request_time(x):
+    """Best available time of a request record (receive time, else request time); None if unknown."""
+    return x.get("recv_epoch") or x.get("request_epoch")
+
+
+def percentile(values, q):
+    if not values:
+        return None
+    vs = sorted(values)
+    return vs[int(q * (len(vs) - 1))]
+
+
+def classify_error(x):
+    """Bucket for a failed request: '403', '502', 'other_http' (any other non-2xx status),
+    'parse_error' (a 2xx response whose body was unusable) or 'no_http_response' (timeout, DNS, TLS ...)."""
+    http = x.get("http")
+    if http == 403:
+        return "403"
+    if http == 502:
+        return "502"
+    if http is None:
+        return "no_http_response"
+    if 200 <= http < 300:
+        return "parse_error"
+    return "other_http"
+
+
+def exchange_stats(records):
+    """Success/error/response-time statistics for one exchange; no data -> None, never 0."""
+    n = len(records)
+    ok = [x for x in records if x.get("ok")]
+    bad = [x for x in records if not x.get("ok")]
+    def dur(x):
+        d = x.get("duration")
+        return d if isinstance(d, (int, float)) and not isinstance(d, bool) else None
+    # successful responses only (kept under the original key names)
+    durs = [dur(x) for x in ok if dur(x) is not None]
+    # every request that received ANY HTTP response (200, 403, 502 ...): this is server/edge latency
+    http_durs = [dur(x) for x in records if x.get("http") is not None and dur(x) is not None]
+    # requests with no HTTP response at all: the duration is time-to-failure (usually the timeout), NOT latency
+    fail_durs = [dur(x) for x in records if x.get("http") is None and dur(x) is not None]
+    cls = {"403": 0, "502": 0, "other_http": 0, "parse_error": 0, "no_http_response": 0}
+    for x in bad:
+        cls[classify_error(x)] += 1
+    return {"requests": n, "successes": len(ok), "errors": len(bad),
+            "errors_403": cls["403"], "errors_502": cls["502"], "errors_other_http": cls["other_http"],
+            "errors_parse": cls["parse_error"], "errors_no_http_response": cls["no_http_response"],
+            "success_rate": (len(ok) / n) if n else None,
+            "response_time_median_s": statistics.median(durs) if durs else None,
+            "response_time_p95_s": percentile(durs, 0.95),
+            "response_time_max_s": max(durs) if durs else None,
+            "http_response_time_median_s": statistics.median(http_durs) if http_durs else None,
+            "http_response_time_p95_s": percentile(http_durs, 0.95),
+            "http_response_time_max_s": max(http_durs) if http_durs else None,
+            "time_to_failure_no_http_median_s": statistics.median(fail_durs) if fail_durs else None,
+            "time_to_failure_no_http_p95_s": percentile(fail_durs, 0.95),
+            "time_to_failure_no_http_max_s": max(fail_durs) if fail_durs else None}
+
+
+def error_samples(rows, limit=5):
+    """First few DISTINCT failures per exchange with body/headers (for diagnosing the cause)."""
+    out = {"bitpin": [], "nobitex": []}
+    seen = set()
+    for r in rows:
+        for name in out:
+            x = r[name]
+            if x.get("ok") or len(out[name]) >= limit:
+                continue
+            key = (name, x.get("http"), x.get("error"), x.get("error_body"),
+                   json.dumps(x.get("response_headers"), sort_keys=True))
+            if key in seen:
+                continue
+            seen.add(key)
+            out[name].append({"seq": r.get("seq"), "http": x.get("http"), "error": x.get("error"),
+                              "error_body": x.get("error_body"), "response_headers": x.get("response_headers"),
+                              "recv_utc": x.get("recv_utc"), "duration": x.get("duration")})
+    return out
+
+
+def hourly_report(rows, pairs, interval_seconds):
+    """Per UTC hour and exchange: requests, successes, 403/502, response times; plus valid-pair coverage.
+    Coverage % = valid pairs * interval / observed seconds of that hour; null when the hour has no observed window."""
+    times = [t for r in rows for t in (request_time(r["bitpin"]), request_time(r["nobitex"])) if t]
+    if not times:
+        return []
+    run_start, run_end = min(times), max(times)
+    buckets = {}
+    for r in rows:
+        for name in ("bitpin", "nobitex"):
+            t = request_time(r[name])
+            if t is None:
+                continue
+            hour = int(t // 3600) * 3600
+            buckets.setdefault(hour, {"bitpin": [], "nobitex": [], "pairs": 0, "valid": 0})[name].append(r[name])
+    for p in pairs:
+        if p.get("t") is None:
+            continue
+        hour = int(p["t"] // 3600) * 3600
+        b = buckets.setdefault(hour, {"bitpin": [], "nobitex": [], "pairs": 0, "valid": 0})
+        b["pairs"] += 1
+        b["valid"] += 1 if p.get("status") == "OK" else 0
+    out = []
+    for hour in sorted(buckets):
+        b = buckets[hour]
+        window = min(hour + 3600, run_end) - max(hour, run_start)
+        cov = min(100.0, b["valid"] * float(interval_seconds) / window * 100.0) if window > 0 else None
+        out.append({"hour_utc": utc_iso(hour), "observed_window_seconds": window if window > 0 else None,
+                    "bitpin": exchange_stats(b["bitpin"]), "nobitex": exchange_stats(b["nobitex"]),
+                    "pairs": b["pairs"], "valid_pairs": b["valid"], "coverage_pct": cov})
+    return out
+
+
+def hourly_csv_rows(hourly):
+    rows = []
+    for h in hourly:
+        row = {"hour_utc": h["hour_utc"], "pairs": h["pairs"], "valid_pairs": h["valid_pairs"],
+               "coverage_pct": h["coverage_pct"]}
+        for name in ("bitpin", "nobitex"):
+            for k, v in h[name].items():
+                row["%s_%s" % (name, k)] = v
+        rows.append(row)
+    return rows
+
+
+def na(value, fmt):
+    return "N/A" if value is None else fmt % value
+
+
+def render_hourly_markdown(hourly):
+    L = ["## Hourly report (UTC; N/A = no data)", "",
+         "| hour | NB req | NB ok | NB 403 | NB 502 | NB ok % | NB ok med s | NB ok p95 s | NB any-HTTP med s | BP req | BP ok | BP ok % | BP med s | valid pairs | coverage % |",
+         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for h in hourly:
+        nb, bp = h["nobitex"], h["bitpin"]
+        L.append("| %s | %d | %d | %d | %d | %s | %s | %s | %s | %d | %d | %s | %s | %d/%d | %s |" % (
+            h["hour_utc"][:13], nb["requests"], nb["successes"], nb["errors_403"], nb["errors_502"],
+            na(nb["success_rate"] and nb["success_rate"] * 100, "%.1f") if nb["success_rate"] is not None else "N/A",
+            na(nb["response_time_median_s"], "%.3f"), na(nb["response_time_p95_s"], "%.3f"),
+            na(nb["http_response_time_median_s"], "%.3f"),
+            bp["requests"], bp["successes"],
+            ("%.1f" % (bp["success_rate"] * 100)) if bp["success_rate"] is not None else "N/A",
+            na(bp["response_time_median_s"], "%.3f"), h["valid_pairs"], h["pairs"], na(h["coverage_pct"], "%.1f")))
+    L.append("")
+    return L
+
+
+def render_fetch_markdown(fetch):
+    L = ["## Fetch diagnostics", ""]
+    for name in ("bitpin", "nobitex"):
+        st = fetch.get("stats", {}).get(name)
+        if not st:
+            continue
+        L.append("- %s: %d requests, %d ok (%s%%), 403: %d, 502: %d, other HTTP: %d, parse: %d, no HTTP response: %d" % (
+            name, st["requests"], st["successes"], na(None if st["success_rate"] is None else st["success_rate"] * 100, "%.1f"),
+            st["errors_403"], st["errors_502"], st["errors_other_http"], st["errors_parse"], st["errors_no_http_response"]))
+        L.append("  - latency of successful responses: median %s s, p95 %s s | of ALL HTTP responses: median %s s, p95 %s s | "
+                 "time-to-failure without HTTP response (not latency): median %s s, p95 %s s" % (
+                     na(st["response_time_median_s"], "%.3f"), na(st["response_time_p95_s"], "%.3f"),
+                     na(st["http_response_time_median_s"], "%.3f"), na(st["http_response_time_p95_s"], "%.3f"),
+                     na(st["time_to_failure_no_http_median_s"], "%.3f"), na(st["time_to_failure_no_http_p95_s"], "%.3f")))
+    for name, items in fetch.get("error_samples", {}).items():
+        for it in items:
+            L.append("  - sample %s seq %s: HTTP %s | headers %s | body %s" % (
+                name, it["seq"], it["http"], json.dumps(it["response_headers"], ensure_ascii=False),
+                json.dumps(it["error_body"], ensure_ascii=False)))
+    L.append("")
+    return L
+
+
+HOURLY_FIELDS = (["hour_utc", "pairs", "valid_pairs", "coverage_pct"] +
+                 ["%s_%s" % (n, k) for n in ("bitpin", "nobitex") for k in
+                  ("requests", "successes", "errors", "errors_403", "errors_502", "errors_other_http",
+                   "errors_parse", "errors_no_http_response", "success_rate", "response_time_median_s",
+                   "response_time_p95_s", "response_time_max_s", "http_response_time_median_s",
+                   "http_response_time_p95_s", "http_response_time_max_s", "time_to_failure_no_http_median_s",
+                   "time_to_failure_no_http_p95_s", "time_to_failure_no_http_max_s")])
+
+
+def resolve_interval(args):
+    """Sampling interval used for coverage/hourly math: explicit --interval-hint, else the interval recorded
+    by `collect` in <input>.meta.json, else the default.  Returns (seconds, source)."""
+    hint = getattr(args, "interval_hint", None)
+    if hint is not None:
+        return float(hint), "argument --interval-hint"
+    inputs = args.input if isinstance(args.input, (list, tuple)) else [args.input]
+    values = []
+    for path in inputs:
+        try:
+            v = json.loads(Path(str(path) + ".meta.json").read_text(encoding="utf-8")).get("interval_seconds")
+        except (OSError, ValueError):
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            values.append(float(v))
+    if values:
+        if len(set(values)) > 1:
+            return max(values), "metadata (chunks disagree %s; largest used)" % sorted(set(values))
+        return values[0], "metadata"
+    return DEFAULT_INTERVAL_SECONDS, "default (no usable metadata)"
+
+
 def analyze(args):
     rows = load_samples(args.input)
+    interval_used, interval_source = resolve_interval(args)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     bitpin_div = Decimal(10) if args.bitpin_unit == "rial" else Decimal(1)
     nob_div, ratio = detect_nobitex_divisor(rows, bitpin_div)
-    report = {"tool": "arbitrage_profit_study", "version": VERSION, "input": [str(x) for x in (args.input if isinstance(args.input, (list, tuple)) else [args.input])], "n_rows": len(rows),
+    report = {"tool": "arbitrage_profit_study", "version": VERSION, "interval_seconds_used": interval_used, "interval_source": interval_source,
+              "input": [str(x) for x in (args.input if isinstance(args.input, (list, tuple)) else [args.input])], "n_rows": len(rows),
               "unverified": UNVERIFIED_NOTES, "bitpin_unit_assumed": args.bitpin_unit + " (UNVERIFIED)",
               "nobitex_divisor_detected": str(nob_div) if nob_div else None,
               "nobitex_bitpin_median_mid_ratio_raw": float(ratio) if ratio is not None else None,
@@ -660,22 +943,42 @@ def analyze(args):
             if not x.get("ok"):
                 key = "%s: %s" % (name, x.get("error"))
                 fetch["errors"][key] = fetch["errors"].get(key, 0) + 1
+    fetch["stats"] = {n: exchange_stats([r[n] for r in rows]) for n in ("bitpin", "nobitex")}
+    fetch["error_samples"] = error_samples(rows)
     report["fetch"] = fetch
+    report["runner_network"] = {}
+    for pth in ([Path(str(x) + ".meta.json") for x in args.input] if isinstance(args.input, (list, tuple)) else []):
+        try:
+            meta = json.loads(pth.read_text(encoding="utf-8"))
+            report["runner_network"][pth.name] = {"start": meta.get("runner_network_start"), "end": meta.get("runner_network_end"),
+                                                  "recorded": meta.get("runner_network_recorded")}
+        except (OSError, ValueError):
+            report["runner_network"][pth.name] = {"start": None, "end": None, "recorded": None, "status": "UNAVAILABLE (no meta file)"}
     if nob_div is None:
         report["fatal"] = ("UNIT_MISMATCH_OR_NO_DATA: no valid pair or Nobitex/Bitpin ratio not near 1 or 10; "
                            "no profit is computed.")
+        fatal_pairs = prepare_pairs(rows, bitpin_div, Decimal(1))
+        for fp in fatal_pairs:  # units unknown here: nothing is valid
+            if fp["status"] == "OK":
+                fp["status"] = "UNIT_UNDETERMINED"
+        report["hourly"] = hourly_report(rows, fatal_pairs, interval_used)
+        report["pairs_without_time"] = sum(1 for p in fatal_pairs if p["t"] is None)
         (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-        (out / "report.md").write_text("# Net profit report\n\n**No profit computed.** " + report["fatal"] + "\n\nFetch: " +
-                                       json.dumps(fetch, ensure_ascii=False) + "\n", encoding="utf-8")
+        (out / "report.md").write_text("# Net profit report\n\n**No profit computed.** " + report["fatal"] + "\n\n" +
+                                       "\n".join(render_fetch_markdown(fetch) + render_hourly_markdown(report["hourly"])) + "\n",
+                                       encoding="utf-8")
+        write_csv(out / "hourly.csv", hourly_csv_rows(report["hourly"]), HOURLY_FIELDS)
         print(report["fatal"])
         return report
     pairs = prepare_pairs(rows, bitpin_div, nob_div)
     ok = [p for p in pairs if p["status"] == "OK"]
-    coverage = calculate_coverage(pairs, args.interval_hint)
+    coverage = calculate_coverage(pairs, interval_used)
     hours = coverage["valid_data_coverage_hours"]
     status_counts = {}
     for p in pairs:
         status_counts[p["status"]] = status_counts.get(p["status"], 0) + 1
+    report["hourly"] = hourly_report(rows, pairs, interval_used)
+    report["pairs_without_time"] = sum(1 for p in pairs if p["t"] is None)
     report.update({"hours_covered": hours, "coverage": coverage,
                    "pairs_total": len(pairs), "pairs_valid": len(ok),
                    "pair_status_counts": status_counts, "gross_best_price_edge": gross_edge_stats(pairs)})
@@ -714,7 +1017,7 @@ def analyze(args):
         for e in r.episodes:
             ep_rows.append({**e, "start_utc": utc_iso(e["start_t"]), "end_utc": utc_iso(e["end_t"]),
                             "peak_net_pct": float(e["peak_net_pct"] * 100), "min_net_pct": float(e["min_net_pct"] * 100),
-                            "depth_sufficient": True, "duration_resolution_s": args.interval_hint})
+                            "depth_sufficient": True, "duration_resolution_s": interval_used})
     write_csv(out / "opportunities.csv", ep_rows, ["mode", "fee", "budget", "withdrawal_usdt", "direction", "start_utc", "end_utc",
               "duration_s", "duration_resolution_s", "n_positive", "peak_net_pct", "min_net_pct", "depth_sufficient",
               "confirmed", "traded", "outcome"])
@@ -727,7 +1030,8 @@ def analyze(args):
                             "slip_buy": float(t["slip_buy"] * 100), "slip_sell": float(t["slip_sell"] * 100)})
     write_csv(out / "trades.csv", tr_rows, ["mode", "fee", "budget", "withdrawal_usdt", "direction", "entry_utc", "exec_utc",
               "profit_toman", "net_pct", "avg_buy", "avg_sell", "slip_buy", "slip_sell"])
-    report["files"] = ["samples.csv", "opportunities.csv", "trades.csv", "report.json", "report.md"]
+    write_csv(out / "hourly.csv", hourly_csv_rows(report["hourly"]), HOURLY_FIELDS)
+    report["files"] = ["samples.csv", "opportunities.csv", "trades.csv", "hourly.csv", "report.json", "report.md"]
     (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
     (out / "report.md").write_text(render_markdown(report), encoding="utf-8")
     print("analysis written to", out)
@@ -741,10 +1045,14 @@ def render_markdown(rep):
          (cov["valid_data_coverage_hours"], cov["wall_clock_span_hours"], cov["coverage_pct"]),
          "Uncovered gaps: %d | gap time: %.1f s | longest uncovered interval: %.1f s | invalid intervals: %d" %
          (cov["gap_count"], cov["gap_seconds"], cov["longest_uncovered_interval_seconds"], cov["invalid_intervals"]),
-         "Valid pairs: %d / %d" % (rep["pairs_valid"], rep["pairs_total"]),
+         "Valid pairs: %d / %d | pairs without any timestamp: %s | sampling interval used: %s s (%s)" % (
+             rep["pairs_valid"], rep["pairs_total"], rep.get("pairs_without_time", "N/A"),
+             rep.get("interval_seconds_used", "N/A"), rep.get("interval_source", "N/A")),
          "Pair status counts: %s" % json.dumps(rep["pair_status_counts"]),
-         "Fetch: %s" % json.dumps(rep["fetch"], ensure_ascii=False), "",
-         "## Limitations (UNVERIFIED / not modelled)", ""]
+         "Fetch: %s" % json.dumps({k: v for k, v in rep["fetch"].items() if k not in ("stats", "error_samples")}, ensure_ascii=False),
+         "Runner network: %s" % json.dumps(rep.get("runner_network"), ensure_ascii=False), ""]
+    L += render_fetch_markdown(rep["fetch"]) + render_hourly_markdown(rep.get("hourly", []))
+    L += ["## Limitations (UNVERIFIED / not modelled)", ""]
     L += ["- " + x for x in rep["unverified"]]
     L += ["", "## Best-price gross edge (no depth, no fee), % ", "", "```", json.dumps(rep["gross_best_price_edge"], indent=1), "```", "",
           "## Scenarios (all fees are scenarios, NOT verified)", "",
@@ -767,6 +1075,8 @@ def main(argv=None):
     c.add_argument("--out", default="arb_samples.jsonl")
     c.add_argument("--duration-seconds", type=float, required=True)
     c.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_SECONDS)
+    c.add_argument("--record-runner-network", choices=["auto", "yes", "no"], default="auto",
+                   help="record the public egress IP/region (auto = only on GitHub Actions)")
     a = sub.add_parser("analyze")
     a.add_argument("--input", required=True, nargs="+", help="one or more JSONL chunk files")
     a.add_argument("--out-dir", default="arb_report")
@@ -774,7 +1084,8 @@ def main(argv=None):
     a.add_argument("--withdrawal-fee-usdt", action="append", help="USDT withdrawal fee scenario (UNVERIFIED)")
     a.add_argument("--transfer-delay-seconds", type=float, default=DEFAULT_TRANSFER_DELAY)
     a.add_argument("--bitpin-unit", choices=["toman", "rial"], default="toman")
-    a.add_argument("--interval-hint", type=float, default=DEFAULT_INTERVAL_SECONDS)
+    a.add_argument("--interval-hint", type=float, default=None,
+                   help="override the sampling interval; default: read from <input>.meta.json")
     args = ap.parse_args(argv)
     if args.cmd == "collect":
         collect(args)
