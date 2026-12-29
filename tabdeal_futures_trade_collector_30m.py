@@ -8,6 +8,9 @@ orders, no account access, no transfers. No candles are built here.
 Message envelope: the root JSON object carries "trade" and/or "order". Whether
 "trade" is one object or a list has not been confirmed, so both are accepted.
 Anything that does not validate goes to rejected.jsonl, never to trades.csv.
+
+Several trades may share one sequence, so nothing is dropped within a
+connection. Duplicates are removed only after a reconnect, by occurrence count.
 """
 
 from __future__ import annotations
@@ -120,12 +123,14 @@ class Store:
             "connected_seconds": 0.0, "messages": 0, "non_json_messages": 0,
             "trades_written": 0, "order_messages": 0, "other_messages": 0,
             "rejected_trades": 0, "duplicate_trades": 0, "sequence_conflicts": 0,
+            "shared_sequence_trades": 0,
             "sequence_not_increasing": 0, "sequence_jumps": 0,
             "trades_without_utc_time": 0, "errors": 0, "error_samples": [],
             "idle_reconnects": 0, "disconnects": [], "receive_gaps": [],
             "subscribe_failures": 0, "shutdown_errors": 0,
         } for s in symbols}
         self.seen: dict[str, dict[int, set]] = {s: {} for s in symbols}
+        self.occurrences: dict[tuple, list[int]] = {}
         self.last_seq: dict[str, int] = {}
         self.last_rx: dict[str, tuple[float, float, int]] = {}
 
@@ -241,11 +246,16 @@ class Store:
         content = (Decimal(str(trade["price"])), Decimal(str(trade["amount"])),
                    str(trade["updated"]), trade["side_name"])
         known = self.seen[symbol].get(seq, set())
-        if content in known:
+        # [rows written, connection, seen on it, rows written before it]
+        count = self.occurrences.setdefault((symbol, seq, content), [0, 0, 0, 0])
+        if count[1] != base["connection_no"]:
+            count[1:] = [base["connection_no"], 0, count[0]]
+        count[2] += 1
+        if count[2] <= count[3]:  # replay of a row from an earlier connection
             st["duplicate_trades"] += 1
             return
-        conflict = bool(known)
-        if conflict:  # same sequence, new content: keep every version
+        conflict = bool(known) and content not in known
+        if conflict:  # same sequence, different content: log it, keep the row
             st["sequence_conflicts"] += 1
             self._line("conflicts", {
                 **base, "sequence": seq,
@@ -268,7 +278,10 @@ class Store:
             "connection_no": base["connection_no"],
             "sequence_conflict": int(conflict)})
         self.files["trades"].flush()
+        if known:
+            st["shared_sequence_trades"] += 1
         self.seen[symbol].setdefault(seq, set()).add(content)
+        count[0] += 1
         st["trades_written"] += 1
 
     def close(self) -> None:
@@ -425,7 +438,7 @@ def build_report(store: Store, started: str, duration: float, actual: float,
         if not st["connected_at_end"]:
             failures.append(f"{symbol}:not_connected_at_end")
         for key in ("disconnects", "receive_gaps", "subscribe_failures", "errors",
-                    "rejected_trades", "sequence_conflicts"):
+                    "rejected_trades"):
             if st[key]:
                 issues.append(f"{symbol}:{key}")
     status = ("incomplete" if failures
@@ -440,7 +453,8 @@ def build_report(store: Store, started: str, duration: float, actual: float,
         "note": "no status proves that the data has no gaps or losses",
         "totals": {k: sum(st[k] for st in stats.values()) for k in (
             "messages", "trades_written", "order_messages", "rejected_trades",
-            "duplicate_trades", "sequence_conflicts", "errors")},
+            "duplicate_trades", "sequence_conflicts", "shared_sequence_trades",
+            "errors")},
         "symbols": stats,
     }
 
