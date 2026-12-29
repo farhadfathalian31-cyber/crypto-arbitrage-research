@@ -1,0 +1,32 @@
+name: Exir Read-Only Connectivity Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exir-connectivity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Exir public API test
+        run: python exir_connectivity_test.py
+
+      - name: Upload diagnostic results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exir-connectivity-results
+          path: exir_test_results/
+          if-no-files-found: warn
+          retention-days: 7
