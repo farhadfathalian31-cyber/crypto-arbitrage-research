@@ -34,7 +34,7 @@ jobs:
           WS_SECONDS: "7200"
           OUTPUT_DIR: "out"
           PYTHONUNBUFFERED: "1"
-        run: python tabdeal_futures_trade_collector_30m.py
+        run: python tabdeal_futures_trade_collector_2h.py
 
       - name: Upload outputs
         if: always()
