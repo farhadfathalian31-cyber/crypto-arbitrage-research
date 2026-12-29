@@ -10,7 +10,7 @@ Verified source basis:
   wss://api1.tabdeal.org/special_margin/stream/
 - Official SDK SpotWebsocketClient.market_order_book() subscription format:
   <symbol>@depth@2000ms
-The official Futures WebSocket client inherits that public order-book helper.
+The official SDK uses the special_margin WebSocket base URL and subscribes with <symbol>@depth@2000ms. This diagnostic normalizes the Futures symbol spelling to match the SDK examples.
 """
 
 from __future__ import annotations
@@ -127,7 +127,7 @@ def run_websocket(symbols: list[str]) -> dict[str, Any]:
 
     def on_open(ws: Any) -> None:
         state["connected"] = True
-        params = [f"{symbol}@depth@2000ms" for symbol in symbols]
+        params = [symbol.replace("_", "") + "@depth@2000ms" for symbol in symbols]
         ws.send(json.dumps({"method": "SUBSCRIBE", "id": 1, "params": params}))
         emit("websocket_subscribe_sent", url=WS_URL, streams=params)
 
@@ -154,6 +154,12 @@ def run_websocket(symbols: list[str]) -> dict[str, Any]:
         symbol = data.get("s") or data.get("symbol")
         if not symbol and isinstance(stream_name, str):
             symbol = stream_name.split("@", 1)[0]
+        if symbol not in state["symbols"]:
+            normalized = str(symbol).replace("_", "")
+            symbol = next(
+                (known for known in state["symbols"] if known.replace("_", "") == normalized),
+                None,
+            )
         if symbol not in state["symbols"]:
             # Do not guess a symbol from message ordering.
             return
