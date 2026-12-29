@@ -29,19 +29,18 @@ jobs:
       - name: Install dependency
         run: python -m pip install websocket-client==1.8.0
 
-      - name: Collect public Futures trades for 2 hours (read only)
+      - name: Collect public Futures trades for 2 hours
         env:
           WS_SECONDS: "7200"
           OUTPUT_DIR: "out"
           PYTHONUNBUFFERED: "1"
-        run: python tabdeal-futures-trade-collector-30m.py
+        run: python tabdeal_futures_trade_collector_30m.py
 
       - name: Upload outputs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: tabdeal-futures-trades-2h-${{ github.run_id }}-${{ github.run_attempt }}
+          name: "tabdeal-futures-trades-2h-${{ github.run_id }}-${{ github.run_attempt }}"
           path: out/
           if-no-files-found: warn
           retention-days: 14
-```
