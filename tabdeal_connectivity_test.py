@@ -122,21 +122,58 @@ def parse_level(level: Any) -> tuple[float | None, float | None]:
     return None, None
 
 
+FIAT_QUOTES = {"IRT", "IRR", "TMN", "TOMAN", "RIAL"}
+
+
+def _norm_symbol(value: Any) -> str:
+    return "".join(ch for ch in str(value or "").upper() if ch.isalnum())
+
+
 def discover_usdt_irt(payload: Any) -> dict[str, Any]:
-    result = {"valid": False, "symbol": None, "status": None, "markets_count": 0, "error": None}
-    if not isinstance(payload, list):
-        result["error"] = "exchangeInfo response is not a JSON array"
+    result: dict[str, Any] = {
+        "valid": False, "symbol": None, "status": None, "markets_count": 0, "error": None,
+        "payload_type": type(payload).__name__,
+        "first_market_keys": [], "quote_asset_counts": {}, "usdt_related_markets": [],
+        "all_symbols": [],
+    }
+    markets = payload
+    if isinstance(payload, dict):
+        result["payload_top_level_keys"] = [str(k)[:60] for k in list(payload.keys())[:30]]
+        for key in ("symbols", "markets", "data", "result"):
+            if isinstance(payload.get(key), list):
+                markets = payload[key]
+                result["markets_list_key"] = key
+                break
+    if not isinstance(markets, list):
+        result["error"] = "exchangeInfo response does not contain a JSON array of markets"
         return result
-    result["markets_count"] = len(payload)
+    result["markets_count"] = len(markets)
+    dict_markets = [m for m in markets if isinstance(m, dict)]
+    if dict_markets:
+        result["first_market_keys"] = [str(k)[:60] for k in list(dict_markets[0].keys())[:40]]
+    quote_counts: dict[str, int] = {}
     matches = []
-    for market in payload:
-        if not isinstance(market, dict):
-            continue
-        symbol = str(market.get("symbol", "")).upper().replace("_", "")
-        base = str(market.get("baseAsset", "")).upper()
-        quote = str(market.get("quoteAsset", "")).upper()
-        if symbol == "USDTIRT" or (base == "USDT" and quote in {"IRT", "IRR"}):
+    for market in dict_markets:
+        base = str(market.get("baseAsset", market.get("base", ""))).upper()
+        quote = str(market.get("quoteAsset", market.get("quote", ""))).upper()
+        names = {_norm_symbol(market.get(k)) for k in ("symbol", "tabdealSymbol", "name") if market.get(k)}
+        if quote:
+            quote_counts[quote] = quote_counts.get(quote, 0) + 1
+        label = market.get("symbol") or market.get("tabdealSymbol") or market.get("name")
+        if label is not None and len(result["all_symbols"]) < 3000:
+            result["all_symbols"].append(str(label)[:40])
+        is_usdt_related = base == "USDT" or any("USDT" in n for n in names)
+        if is_usdt_related and len(result["usdt_related_markets"]) < 40:
+            result["usdt_related_markets"].append({
+                k: market.get(k) for k in ("symbol", "tabdealSymbol", "baseAsset", "quoteAsset", "status")
+                if k in market
+            })
+        strict = (base == "USDT" and quote in FIAT_QUOTES) or any(
+            n in {"USDT" + q for q in FIAT_QUOTES} for n in names
+        )
+        if strict:
             matches.append(market)
+    result["quote_asset_counts"] = dict(sorted(quote_counts.items(), key=lambda kv: -kv[1])[:20])
     if not matches:
         result["error"] = "USDT/IRT market not found in public exchangeInfo response"
         return result
@@ -148,6 +185,7 @@ def discover_usdt_irt(payload: Any) -> dict[str, Any]:
         "base_asset": chosen.get("baseAsset"),
         "quote_asset": chosen.get("quoteAsset"),
         "is_spot_trading_allowed": chosen.get("isSpotTradingAllowed"),
+        "matching_markets_count": len(matches),
     })
     return result
 
@@ -362,7 +400,7 @@ def main() -> int:
             fingerprints.append(hashlib.sha256(canonical.encode()).hexdigest())
     unique_snapshots = len(set(fingerprints))
     summary = {
-        "version": "1.1",
+        "version": "1.2",
         "mode": "READ_ONLY_PUBLIC_GET",
         "trading_enabled": False,
         "api_key_used": False,
@@ -398,7 +436,9 @@ def main() -> int:
     print("SUMMARY:")
     print(json.dumps({
         "complete": summary["complete"], "rounds_completed": summary["rounds_completed"],
-        "market": summary["market_discovery"], "ping": summary["ping"],
+        "market": {k: (v[:15] if k == "usdt_related_markets" else v)
+                   for k, v in summary["market_discovery"].items() if k != "all_symbols"},
+        "ping": summary["ping"],
         "depth": summary["depth"], "orderbook_validation": summary["orderbook_validation"],
     }, ensure_ascii=False, indent=2))
     print(f"SUMMARY FILE: {summary_path}")
