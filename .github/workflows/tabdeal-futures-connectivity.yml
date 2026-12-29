@@ -1,0 +1,32 @@
+name: Tabdeal Futures Read-Only Connectivity Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  futures-connectivity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run public Futures API test
+        run: python tabdeal_futures_connectivity_test.py
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tabdeal-futures-connectivity-results
+          path: tabdeal_futures_test_results/
+          if-no-files-found: warn
+          retention-days: 7
