@@ -152,12 +152,78 @@ def discover_usdt_irt(payload: Any) -> dict[str, Any]:
     return result
 
 
+def parse_timestamp(value: Any) -> dict[str, Any]:
+    """Parse epoch seconds/milliseconds or ISO-8601; never guess ambiguous units."""
+    parsed: dict[str, Any] = {
+        "raw": value, "valid": False, "format": None,
+        "epoch_seconds": None, "utc_iso": None, "age_seconds": None,
+        "error": None,
+    }
+    if value is None:
+        parsed["error"] = "timestamp_not_present"
+        return parsed
+    dt = None
+    try:
+        if isinstance(value, bool):
+            raise ValueError("boolean_is_not_timestamp")
+        if isinstance(value, (int, float)):
+            number = float(value)
+            if not (number > 0 and number < float("inf")):
+                raise ValueError("numeric_timestamp_out_of_range")
+            # Contemporary epoch seconds are ~1e9; milliseconds are ~1e12.
+            if number >= 100_000_000_000:
+                epoch = number / 1000.0
+                parsed["format"] = "epoch_milliseconds"
+            elif number >= 1_000_000_000:
+                epoch = number
+                parsed["format"] = "epoch_seconds"
+            else:
+                raise ValueError("numeric_timestamp_unit_ambiguous_or_out_of_range")
+            dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
+        elif isinstance(value, str):
+            text = value.strip()
+            if not text:
+                raise ValueError("empty_timestamp")
+            # Numeric strings are accepted using the same seconds/ms thresholds.
+            try:
+                numeric = float(text)
+            except ValueError:
+                numeric = None
+            if numeric is not None:
+                return parse_timestamp(numeric)
+            iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+            dt = datetime.fromisoformat(iso_text)
+            if dt.tzinfo is None:
+                raise ValueError("iso_timestamp_missing_timezone")
+            dt = dt.astimezone(timezone.utc)
+            parsed["format"] = "iso8601"
+        else:
+            raise ValueError(f"unsupported_timestamp_type:{type(value).__name__}")
+        epoch = dt.timestamp()
+        parsed.update({
+            "valid": True,
+            "epoch_seconds": round(epoch, 3),
+            "utc_iso": dt.isoformat().replace("+00:00", "Z"),
+            "age_seconds": round(datetime.now(timezone.utc).timestamp() - epoch, 3),
+        })
+    except (ValueError, OverflowError, OSError) as exc:
+        parsed["error"] = str(exc)[:160]
+    return parsed
+
+
+def depth_symbol_params(symbol: str) -> dict[str, str]:
+    """Match the official Tabdeal SDK parameter rule for discovered symbols."""
+    if "_" in symbol:
+        return {"tabdealSymbol": symbol}
+    return {"symbol": symbol}
+
+
 def inspect_orderbook(payload: Any) -> dict[str, Any]:
     info: dict[str, Any] = {
         "valid": False, "bid_levels": 0, "ask_levels": 0,
         "best_bid": None, "best_ask": None, "spread": None,
-        "timestamp": None, "timestamp_age_seconds": None,
-        "timestamp_note": "The documented Spot REST depth response has no timestamp field; freshness is assessed by comparing repeated snapshots. WebSocket event time is not tested in this REST-only diagnostic.",
+        "timestamp": None, "timestamp_parsed": None, "timestamp_age_seconds": None,
+        "timestamp_note": "If the response supplies a timestamp, numeric epoch seconds/milliseconds and ISO-8601 with timezone are parsed. If absent, it remains N/A; no timestamp is fabricated.",
         "errors": [],
     }
     if not isinstance(payload, dict):
@@ -191,7 +257,10 @@ def inspect_orderbook(payload: Any) -> dict[str, Any]:
         info["errors"].append("Orderbook is crossed or locked (best_bid >= best_ask)")
     info["best_bid"], info["best_ask"] = best_bid, best_ask
     info["spread"] = round(best_ask - best_bid, 12) if best_bid is not None and best_ask is not None else None
-    info["timestamp"] = payload.get("timestamp", payload.get("E", payload.get("lastUpdateTime")))
+    timestamp_value = next((payload[k] for k in ("timestamp", "E", "lastUpdateTime", "updateTime", "time") if payload.get(k) is not None), None)
+    info["timestamp"] = timestamp_value
+    info["timestamp_parsed"] = parse_timestamp(timestamp_value)
+    info["timestamp_age_seconds"] = info["timestamp_parsed"].get("age_seconds")
     info["valid"] = not info["errors"]
     return info
 
@@ -233,7 +302,7 @@ def main() -> int:
     print("MODE: READ ONLY | PUBLIC GET ONLY | TRADING DISABLED | API KEY NOT USED")
     print(f"START UTC: {started_wall}")
     print(f"DURATION: {DURATION_SECONDS}s | INTERVAL: {INTERVAL_SECONDS}s")
-    print("Endpoints: GET /r/api/v1/ping, /exchangeInfo, /depth?symbol=USDTIRT&limit=50")
+    print("Endpoints: GET /r/api/v1/ping, /exchangeInfo, /depth (symbol parameter discovered from exchangeInfo)")
     print("Egress IP lookup: best effort via ipinfo.io")
     print("No retries; 11 rounds maximum; 23 Tabdeal GET requests maximum (1 exchangeInfo + 11 ping + 11 depth).")
 
@@ -259,7 +328,7 @@ def main() -> int:
                 inspection = None
                 if market.get("valid") and market.get("symbol"):
                     symbol = str(market["symbol"])
-                    query = urllib.parse.urlencode({"symbol": symbol, "limit": DEPTH_LIMIT})
+                    query = urllib.parse.urlencode({**depth_symbol_params(symbol), "limit": DEPTH_LIMIT})
                     depth = safe_request(BASE_URL + "/depth?" + query, "depth")
                     if depth["json_valid"] and not depth["body_truncated"]:
                         inspection = inspect_orderbook(depth["response"])
@@ -293,7 +362,7 @@ def main() -> int:
             fingerprints.append(hashlib.sha256(canonical.encode()).hexdigest())
     unique_snapshots = len(set(fingerprints))
     summary = {
-        "version": "1.0",
+        "version": "1.1",
         "mode": "READ_ONLY_PUBLIC_GET",
         "trading_enabled": False,
         "api_key_used": False,
@@ -317,7 +386,7 @@ def main() -> int:
         },
         "limitations": [
             "Only public Spot GET endpoints are used. No API key, account endpoint, private data, order, trade, wallet, deposit, or withdrawal operation is called.",
-            "The official REST depth response documents bids/asks but no timestamp; repeated snapshots are compared instead of claiming timestamp freshness.",
+            "Any timestamp present in a REST depth response is parsed as epoch seconds, epoch milliseconds, or timezone-qualified ISO-8601. Missing timestamps remain N/A; naive ISO timestamps are rejected as ambiguous.",
             f"Depth request asks for {DEPTH_LIMIT} levels; the exchange may return fewer.",
             "Rate limit was not confirmed from the reviewed documentation; the test uses a 30-second interval and no retries.",
             "GitHub Actions measures GitHub runner egress, not a future VPS IP; runner egress can change between runs.",
