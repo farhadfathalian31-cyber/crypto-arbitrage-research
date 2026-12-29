@@ -1,0 +1,82 @@
+name: Tabdeal Futures Candle Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      collector_run_id:
+        description: "Collector workflow Run ID"
+        required: true
+        type: string
+      collector_artifact_name:
+        description: "Exact Collector artifact name"
+        required: true
+        type: string
+      collector_run_attempt:
+        description: "Collector run attempt"
+        required: true
+        default: "1"
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: tabdeal-candle-builder
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install pytest
+
+      - name: Download Collector data
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.collector_artifact_name }}
+          path: input_run
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.collector_run_id }}
+          run-attempt: ${{ inputs.collector_run_attempt }}
+
+      - name: Validate input
+        run: |
+          test -s input_run/trades.csv
+          test -s input_run/events.jsonl
+          test -s input_run/report.json
+
+      - name: Run tests with real data
+        env:
+          CANDLE_DATA_DIR: input_run
+        run: |
+          pytest -q test_tabdeal_futures_candle_builder.py
+
+      - name: Build candles
+        run: |
+          python tabdeal_futures_candle_builder.py \
+            --input input_run \
+            --output candles_out
+
+      - name: Upload candle results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tabdeal-futures-candles-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candles_out/
+          if-no-files-found: warn
+          retention-days: 14
