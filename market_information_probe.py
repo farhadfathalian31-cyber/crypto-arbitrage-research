@@ -10,14 +10,12 @@ Important: unless the server sends an unambiguous acknowledgement/error,
 subscription status remains UNKNOWN. Field-name matches are observations,
 not proof that a field has official exchange semantics.
 """
-
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
 import math
-import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -30,14 +28,10 @@ WS_URL = "wss://api1.tabdeal.org/special_margin/broadcast/"
 CHANNEL = "BTC_USDT_market_information"
 DEFAULT_DURATION_SECONDS = 300
 OUTPUT_ROOT = Path("market_information_probe_output")
-
-# Exact aliases only. Possible aliases are deliberately narrower and are
-# reported separately; neither category asserts exchange semantics.
 EXACT_MARK_KEYS = {"markprice", "mark_price"}
 POSSIBLE_MARK_KEYS = {"mark", "mark_px", "markpricevalue"}
 EXACT_FUNDING_KEYS = {"fundingrate", "funding_rate"}
 POSSIBLE_FUNDING_KEYS = {"funding", "fundingratevalue", "funding_rate_value"}
-
 ACK_WORDS = {"subscribed", "subscription_success", "subscribe_success", "success"}
 ERROR_WORDS = {"error", "failed", "failure", "subscription_error", "subscribe_error"}
 HEARTBEAT_WORDS = {"ping", "pong", "heartbeat"}
@@ -73,24 +67,28 @@ def _tokens(value: Any) -> set[str]:
     return set()
 
 
+def _contains_signal(tokens: set[str], words: set[str]) -> bool:
+    # Exact token matching avoids accidental substring matches such as
+    # "unsuccessful" being interpreted as "success".
+    return bool(tokens & words)
+
+
 def classify_message(parsed: Any, raw_message: Any = "") -> str:
     tokens = _tokens(parsed)
-    joined = " ".join(tokens)
-    if any(x in tokens or x in joined for x in ERROR_WORDS):
+    if _contains_signal(tokens, ERROR_WORDS):
         return "SUBSCRIPTION_ERROR"
-    if any(x in tokens or x in joined for x in ACK_WORDS):
+    if _contains_signal(tokens, ACK_WORDS):
         return "SUBSCRIPTION_ACK"
-    if any(x in tokens or x in joined for x in HEARTBEAT_WORDS):
+    if _contains_signal(tokens, HEARTBEAT_WORDS):
         return "HEARTBEAT"
-    if any(x in tokens or x in joined for x in CONNECTION_WORDS):
+    if _contains_signal(tokens, CONNECTION_WORDS):
         return "CONNECTION_STATUS"
-    if isinstance(parsed, dict):
-        # A market-data classification requires at least one plausible data
-        # field; it does not imply Mark/Funding semantics.
-        keys = {normalized_key(k) for k in parsed}
-        if keys & (EXACT_MARK_KEYS | POSSIBLE_MARK_KEYS |
-                   EXACT_FUNDING_KEYS | POSSIBLE_FUNDING_KEYS):
-            return "MARKET_DATA"
+
+    # FIX: inspect_fields recursively traverses nested dictionaries and lists.
+    # A matching field at any depth classifies the message as MARKET_DATA.
+    # This is structural classification only, not proof of field semantics.
+    if inspect_fields(parsed):
+        return "MARKET_DATA"
     return "UNKNOWN"
 
 
@@ -144,7 +142,6 @@ def inspect_fields(parsed: Any) -> list[dict[str, Any]]:
                     category, match_type = "funding", "EXACT_MATCH"
                 elif key_norm in POSSIBLE_FUNDING_KEYS:
                     category, match_type = "funding", "POSSIBLE_MATCH"
-
                 if category:
                     observation = _numeric_observation(child)
                     found.append({
@@ -220,7 +217,6 @@ class Probe:
             self.connection_attempts += 1
             self.connection_id += 1
             connection_id = f"connection_{self.connection_id}"
-            connected_at = None
             try:
                 async with websockets.connect(
                     WS_URL, open_timeout=20, close_timeout=10,
@@ -229,19 +225,19 @@ class Probe:
                     connected_at = time.monotonic()
                     if self.connection_attempts > 1:
                         self.reconnect_count += 1
-                        self.disconnects[-1]["reconnected_utc"] = utc_now()
-                        self.disconnects[-1]["downtime_seconds"] = round(
-                            connected_at - self.disconnects[-1]["disconnected_monotonic"], 3
-                        )
+                        if self.disconnects:
+                            self.disconnects[-1]["reconnected_utc"] = utc_now()
+                            self.disconnects[-1]["downtime_seconds"] = round(
+                                connected_at - self.disconnects[-1]["disconnected_monotonic"], 3
+                            )
                     backoff = self.reconnect_base
-                    # This is the documented plain-text channel identifier;
-                    # no alternative subscribe syntax is attempted.
+                    # Documented plain-text channel identifier; no guessed
+                    # alternate subscription format is attempted.
                     await ws.send(CHANNEL)
-                    connection_deadline = min(deadline, time.monotonic() + max(0, deadline-time.monotonic()))
-                    while not self._stop and time.monotonic() < connection_deadline:
+                    while not self._stop and time.monotonic() < deadline:
                         try:
                             raw = await asyncio.wait_for(
-                                ws.recv(), timeout=min(15, max(0.1, connection_deadline-time.monotonic()))
+                                ws.recv(), timeout=min(15, max(0.1, deadline-time.monotonic()))
                             )
                         except asyncio.TimeoutError:
                             continue
@@ -263,11 +259,12 @@ class Probe:
                             self.subscription_status = "SUCCESS"
                         elif signal == "FAILED":
                             self.subscription_status = "FAILED"
-                        if message_type == "MARKET_DATA":
-                            if any(x["category"] == "mark" for x in matches):
-                                self.mark_message_ids.add(index)
-                            if any(x["category"] == "funding" for x in matches):
-                                self.funding_message_ids.add(index)
+                        # Count messages containing fields independently from
+                        # the number of individual matching fields.
+                        if any(x["category"] == "mark" for x in matches):
+                            self.mark_message_ids.add(index)
+                        if any(x["category"] == "funding" for x in matches):
+                            self.funding_message_ids.add(index)
                         self.matches.extend(matches)
                         self._record({
                             "run_id": self.run_id,
@@ -284,6 +281,7 @@ class Probe:
                 raise
             except Exception as exc:
                 self.errors.append(f"{type(exc).__name__}: {exc}")
+
             if time.monotonic() < deadline and not self._stop:
                 self.disconnect_count += 1
                 disconnected_mono = time.monotonic()

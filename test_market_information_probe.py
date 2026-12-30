@@ -1,5 +1,4 @@
 import asyncio
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +10,7 @@ import market_information_probe as p
 class ProbeUnitTests(unittest.TestCase):
     def test_valid_and_invalid_json(self):
         self.assertEqual(p.parse_message('{"a":1}')[0], "VALID_JSON")
-        self.assertEqual(p.parse_message('not-json')[0], "INVALID_JSON")
+        self.assertEqual(p.parse_message("not-json")[0], "INVALID_JSON")
 
     def test_ack_and_error_classification(self):
         self.assertEqual(p.classify_message({"type": "subscribed"}), "SUBSCRIPTION_ACK")
@@ -38,6 +37,34 @@ class ProbeUnitTests(unittest.TestCase):
         funding = next(x for x in found if x["original_field_name"] == "funding_rate")
         self.assertEqual(funding["associated_funding_time"], 123456)
 
+    def test_nested_mark_and_funding_are_market_data(self):
+        data = {
+            "event": "update",
+            "data": {
+                "symbol": "BTC_USDT",
+                "prices": {
+                    "markPrice": "65000.5",
+                    "funding": "0.0001",
+                },
+            },
+        }
+        self.assertEqual(p.classify_message(data), "MARKET_DATA")
+        found = p.inspect_fields(data)
+        self.assertEqual({item["category"] for item in found}, {"mark", "funding"})
+        self.assertTrue(any(item["json_path"].endswith(".markPrice") for item in found))
+        self.assertTrue(any(item["json_path"].endswith(".funding") for item in found))
+
+    def test_nested_fields_inside_list_are_market_data(self):
+        data = {
+            "data": [
+                {"symbol": "BTC_USDT", "mark_price": "65000"},
+                {"symbol": "BTC_USDT", "funding_rate": "0.0001"},
+            ]
+        }
+        self.assertEqual(p.classify_message(data), "MARKET_DATA")
+        found = p.inspect_fields(data)
+        self.assertEqual(len(found), 2)
+
     def test_numeric_validation(self):
         self.assertTrue(p._numeric_observation("1.25")["valid_positive"])
         self.assertEqual(p._numeric_observation(None)["invalid_reason"], "NULL")
@@ -62,13 +89,19 @@ class ProbeUnitTests(unittest.TestCase):
 
 class MockReconnectTests(unittest.IsolatedAsyncioTestCase):
     async def test_reconnect_after_mock_disconnect(self):
-        # Mock one failed connection followed by a successful short session.
         class FakeWS:
             def __init__(self, messages):
                 self.messages = iter(messages)
-            async def __aenter__(self): return self
-            async def __aexit__(self, *args): return False
-            async def send(self, value): self.sent = value
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def send(self, value):
+                self.sent = value
+
             async def recv(self):
                 try:
                     return next(self.messages)
@@ -77,14 +110,21 @@ class MockReconnectTests(unittest.IsolatedAsyncioTestCase):
                     raise OSError("mock disconnect")
 
         calls = {"n": 0}
+
         def fake_connect(*args, **kwargs):
             calls["n"] += 1
             if calls["n"] == 1:
                 class Failing:
-                    async def __aenter__(self): raise OSError("mock initial failure")
-                    async def __aexit__(self, *args): return False
+                    async def __aenter__(self):
+                        raise OSError("mock initial failure")
+
+                    async def __aexit__(self, *args):
+                        return False
                 return Failing()
-            return FakeWS(['{"type":"subscribed"}', '{"symbol":"BTC_USDT","markPrice":"10"}'])
+            return FakeWS([
+                '{"type":"subscribed"}',
+                '{"symbol":"BTC_USDT","data":{"markPrice":"10"}}',
+            ])
 
         with tempfile.TemporaryDirectory() as tmp:
             probe = p.Probe(1, Path(tmp), reconnect_base=0.01, reconnect_max=0.02)
@@ -94,6 +134,7 @@ class MockReconnectTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(report["reconnect_count"], 1)
             self.assertEqual(report["subscription_status"], "SUCCESS")
             self.assertGreaterEqual(report["messages_received"], 1)
+            self.assertGreaterEqual(report["messages_with_mark_fields"], 1)
 
 
 if __name__ == "__main__":
