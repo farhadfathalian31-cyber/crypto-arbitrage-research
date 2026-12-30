@@ -1,382 +1,303 @@
 #!/usr/bin/env python3
 """
-Tabdeal Market Information Probe.
+Tabdeal Market Information Probe (READ-ONLY diagnostic).
 
-READ-ONLY diagnostic. Uses only the documented Tabdeal Broadcast endpoint
-and the documented plain-text channel subscription used by this probe.
-No API credentials, order endpoints, or trading actions are present.
+Source of the subscription text: https://docs.tabdeal.org/ (broadcast socket,
+"market information": BASE_QUOTE_market_information, sent as plain text).
 
-Important: unless the server sends an unambiguous acknowledgement/error,
-subscription status remains UNKNOWN. Field-name matches are observations,
-not proof that a field has official exchange semantics.
+Two connections run at the same time with identical code:
+  target  -> BTC_USDT_market_information
+  control -> BTC_USDT   (already known to deliver trade/order messages)
+If the control receives data and the target does not, the connection and the
+receive path work and the silence is specific to the target channel.
+
+No API key, no account or order endpoints, no trading.
 """
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import math
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
-
-import websockets
+from typing import Any, Callable
 
 WS_URL = "wss://api1.tabdeal.org/special_margin/broadcast/"
-CHANNEL = "BTC_USDT_market_information"
+TARGET_CHANNEL = "BTC_USDT_market_information"
+CONTROL_CHANNEL = "BTC_USDT"
 DEFAULT_DURATION_SECONDS = 300
 OUTPUT_ROOT = Path("market_information_probe_output")
-EXACT_MARK_KEYS = {"markprice", "mark_price"}
-POSSIBLE_MARK_KEYS = {"mark", "mark_px", "markpricevalue"}
-EXACT_FUNDING_KEYS = {"fundingrate", "funding_rate"}
-POSSIBLE_FUNDING_KEYS = {"funding", "fundingratevalue", "funding_rate_value"}
-ACK_WORDS = {"subscribed", "subscription_success", "subscribe_success", "success"}
-ERROR_WORDS = {"error", "failed", "failure", "subscription_error", "subscribe_error"}
-HEARTBEAT_WORDS = {"ping", "pong", "heartbeat"}
-CONNECTION_WORDS = {"connected", "connection_established", "disconnected", "connection_closed"}
+
+CONNECT_TIMEOUT = 20.0
+RECV_TIMEOUT = 2.0
+PING_EVERY = 20.0
+OPCODE_TEXT, OPCODE_BINARY, OPCODE_CLOSE = 0x1, 0x2, 0x8
+SAMPLE_LIMIT = 10
+
+MARK_KEYS = {"markprice", "mark_price", "mark"}
+FUNDING_KEYS = {"fundingrate", "funding_rate", "funding", "nextfundingtime",
+                "next_funding_time", "fundingtime", "funding_time"}
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def normalized_key(key: Any) -> str:
-    return str(key).strip().lower()
+def default_connect(url: str):
+    import websocket  # websocket-client==1.8.0, same library as the collectors
+    return websocket.create_connection(url, timeout=CONNECT_TIMEOUT)
 
 
-def parse_message(raw_message: Any) -> tuple[str, Any | None]:
+def is_timeout(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or type(exc).__name__ == "WebSocketTimeoutException"
+
+
+def parse_message(text: str) -> tuple[str, Any]:
     try:
-        if isinstance(raw_message, bytes):
-            raw_message = raw_message.decode("utf-8", errors="replace")
-        return "VALID_JSON", json.loads(raw_message)
-    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+        return "VALID_JSON", json.loads(text)
+    except (ValueError, TypeError):
         return "INVALID_JSON", None
 
 
-def _tokens(value: Any) -> set[str]:
+def walk_fields(value: Any, path: str = "$"):
+    """Yield (path, key, value) for every dict key at any depth."""
     if isinstance(value, dict):
-        vals = []
-        for k in ("type", "event", "method", "status", "action", "code"):
-            if k in value:
-                vals.append(str(value[k]).strip().lower())
-        return {x for x in vals if x}
-    if isinstance(value, str):
-        return {value.strip().lower()}
-    return set()
+        for key, child in value.items():
+            yield f"{path}.{key}", str(key), child
+            yield from walk_fields(child, f"{path}.{key}")
+    elif isinstance(value, list):
+        for child in value:
+            yield from walk_fields(child, f"{path}[]")
 
 
-def _contains_signal(tokens: set[str], words: set[str]) -> bool:
-    # Exact token matching avoids accidental substring matches such as
-    # "unsuccessful" being interpreted as "success".
-    return bool(tokens & words)
-
-
-def classify_message(parsed: Any, raw_message: Any = "") -> str:
-    tokens = _tokens(parsed)
-    if _contains_signal(tokens, ERROR_WORDS):
-        return "SUBSCRIPTION_ERROR"
-    if _contains_signal(tokens, ACK_WORDS):
-        return "SUBSCRIPTION_ACK"
-    if _contains_signal(tokens, HEARTBEAT_WORDS):
-        return "HEARTBEAT"
-    if _contains_signal(tokens, CONNECTION_WORDS):
-        return "CONNECTION_STATUS"
-
-    # FIX: inspect_fields recursively traverses nested dictionaries and lists.
-    # A matching field at any depth classifies the message as MARKET_DATA.
-    # This is structural classification only, not proof of field semantics.
-    if inspect_fields(parsed):
-        return "MARKET_DATA"
-    return "UNKNOWN"
-
-
-def _numeric_observation(value: Any) -> dict[str, Any]:
-    result = {
-        "value": value,
-        "data_type": type(value).__name__,
-        "numeric": False,
-        "valid_positive": False,
-        "invalid_reason": None,
-    }
-    if value is None:
-        result["invalid_reason"] = "NULL"
-        return result
-    if isinstance(value, bool):
-        result["invalid_reason"] = "BOOLEAN_NOT_NUMERIC"
-        return result
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        result["invalid_reason"] = "NOT_NUMERIC"
-        return result
-    if not math.isfinite(number):
-        result["invalid_reason"] = "NON_FINITE"
-        return result
-    result["numeric"] = True
-    result["valid_positive"] = number > 0
-    if number == 0:
-        result["invalid_reason"] = "ZERO"
-    elif number < 0:
-        result["invalid_reason"] = "NEGATIVE"
-    return result
-
-
-def inspect_fields(parsed: Any) -> list[dict[str, Any]]:
-    found: list[dict[str, Any]] = []
-
-    def walk(value: Any, path: str = "$", inherited_symbol: str | None = None):
-        if isinstance(value, dict):
-            symbol = value.get("symbol", value.get("s", inherited_symbol))
-            symbol = str(symbol) if symbol is not None else None
-            for key, child in value.items():
-                key_norm = normalized_key(key)
-                category = None
-                match_type = None
-                if key_norm in EXACT_MARK_KEYS:
-                    category, match_type = "mark", "EXACT_MATCH"
-                elif key_norm in POSSIBLE_MARK_KEYS:
-                    category, match_type = "mark", "POSSIBLE_MATCH"
-                elif key_norm in EXACT_FUNDING_KEYS:
-                    category, match_type = "funding", "EXACT_MATCH"
-                elif key_norm in POSSIBLE_FUNDING_KEYS:
-                    category, match_type = "funding", "POSSIBLE_MATCH"
-                if category:
-                    observation = _numeric_observation(child)
-                    found.append({
-                        "category": category,
-                        "match_type": match_type,
-                        "json_path": f"{path}.{key}",
-                        "original_field_name": str(key),
-                        "symbol": symbol,
-                        **observation,
-                        "associated_funding_time": (
-                            value.get("fundingTime", value.get("funding_time",
-                            value.get("nextFundingTime", value.get("next_funding_time"))))
-                            if category == "funding" else None
-                        ),
-                    })
-                walk(child, f"{path}.{key}", symbol)
-        elif isinstance(value, list):
-            for i, child in enumerate(value):
-                walk(child, f"{path}[{i}]", inherited_symbol)
-
-    walk(parsed)
-    return found
-
-
-def subscription_signal(message_type: str) -> str | None:
-    if message_type == "SUBSCRIPTION_ACK":
-        return "SUCCESS"
-    if message_type == "SUBSCRIPTION_ERROR":
-        return "FAILED"
+def field_category(key: str) -> str | None:
+    name = key.strip().lower()
+    if name in MARK_KEYS:
+        return "mark"
+    if name in FUNDING_KEYS:
+        return "funding"
     return None
 
 
+def is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+class ChannelStats:
+    def __init__(self, role: str, channel: str):
+        self.role = role
+        self.channel = channel
+        self.connection_attempts = 0
+        self.successful_connections = 0
+        self.disconnects: list[dict[str, Any]] = []
+        self.messages = 0
+        self.valid_json = 0
+        self.invalid_json = 0
+        self.pings_sent = 0
+        self.first_message_after_seconds: float | None = None
+        self.samples: list[str] = []
+        self.non_json_texts: list[str] = []
+        self.key_paths: dict[str, int] = {}
+        self.matches: dict[str, dict[str, Any]] = {}
+        self.errors: list[str] = []
+
+    def add_message(self, text: str, elapsed: float) -> tuple[str, Any]:
+        self.messages += 1
+        if self.first_message_after_seconds is None:
+            self.first_message_after_seconds = round(elapsed, 3)
+        if len(self.samples) < SAMPLE_LIMIT:
+            self.samples.append(text[:2000])
+        status, parsed = parse_message(text)
+        if status == "VALID_JSON":
+            self.valid_json += 1
+            for path, key, value in walk_fields(parsed):
+                self.key_paths[path] = self.key_paths.get(path, 0) + 1
+                category = field_category(key)
+                if category:
+                    entry = self.matches.setdefault(path, {
+                        "category": category, "count": 0, "first_value": value,
+                        "first_value_is_number": is_finite_number(value)})
+                    entry["count"] += 1
+                    entry["last_value"] = value
+        else:
+            self.invalid_json += 1
+            if len(self.non_json_texts) < SAMPLE_LIMIT:
+                self.non_json_texts.append(text[:2000])
+        return status, parsed
+
+    def as_dict(self) -> dict[str, Any]:
+        data = dict(vars(self))
+        data["disconnect_count"] = len(self.disconnects)
+        return data
+
+
+def conclude(target: ChannelStats, control: ChannelStats) -> str:
+    if target.successful_connections == 0:
+        return "TARGET_CONNECTION_FAILED"
+    if target.messages:
+        if target.matches:
+            return "TARGET_DATA_WITH_MARK_OR_FUNDING_FIELD_NAMES"
+        if target.valid_json:
+            return "TARGET_DATA_WITHOUT_MARK_OR_FUNDING_FIELD_NAMES"
+        return "TARGET_ONLY_NON_JSON_MESSAGES"
+    if control.messages:
+        return "TARGET_SILENT_CONTROL_RECEIVING"
+    return "BOTH_SILENT_OR_FAILED_INCONCLUSIVE"
+
+
 class Probe:
-    def __init__(self, duration: int, output_root: Path = OUTPUT_ROOT,
+    def __init__(self, duration: float, output_root: Path = OUTPUT_ROOT,
+                 connect: Callable[[str], Any] = default_connect,
                  reconnect_base: float = 1.0, reconnect_max: float = 20.0):
         self.duration = duration
-        self.output_root = output_root
+        self.connect = connect
         self.reconnect_base = reconnect_base
         self.reconnect_max = reconnect_max
-        self.run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
-        self.run_dir = output_root / f"run_{self.run_id}"
+        self.run_id = (datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                       + "_" + uuid.uuid4().hex[:8])
+        self.run_dir = Path(output_root) / f"run_{self.run_id}"
         self.run_dir.mkdir(parents=True, exist_ok=False)
         self.raw_path = self.run_dir / "market_information_raw.jsonl"
         self.report_path = self.run_dir / "probe_report.json"
+        self.raw_path.touch()
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.target = ChannelStats("target", TARGET_CHANNEL)
+        self.control = ChannelStats("control", CONTROL_CHANNEL)
         self.started_utc = utc_now()
-        self.started_monotonic = time.monotonic()
-        self.connection_attempts = 0
-        self.reconnect_count = 0
-        self.disconnect_count = 0
-        self.messages_received = 0
-        self.valid_json_messages = 0
-        self.invalid_json_messages = 0
-        self.message_counts = {k: 0 for k in (
-            "SUBSCRIPTION_ACK", "SUBSCRIPTION_ERROR", "MARKET_DATA",
-            "HEARTBEAT", "CONNECTION_STATUS", "UNKNOWN")}
-        self.subscription_status = "UNKNOWN"
-        self.errors: list[str] = []
-        self.disconnects: list[dict[str, Any]] = []
-        self.matches: list[dict[str, Any]] = []
-        self.mark_message_ids: set[int] = set()
-        self.funding_message_ids: set[int] = set()
-        self.connection_id = 0
-        self._stop = False
+        self.started = time.monotonic()
+        self.deadline = self.started + duration
 
-    def _record(self, record: dict[str, Any]):
-        with self.raw_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    def _record(self, record: dict[str, Any]) -> None:
+        with self.lock, self.raw_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    async def run(self):
-        deadline = self.started_monotonic + self.duration
-        backoff = self.reconnect_base
-        while not self._stop and time.monotonic() < deadline:
-            self.connection_attempts += 1
-            self.connection_id += 1
-            connection_id = f"connection_{self.connection_id}"
+    def _active(self) -> bool:
+        return not self.stop.is_set() and time.monotonic() < self.deadline
+
+    def _receive(self, ws: Any, stats: ChannelStats) -> str:
+        """Read one connection until the deadline. Returns a disconnect reason."""
+        ws.settimeout(RECV_TIMEOUT)
+        next_ping = time.monotonic() + PING_EVERY
+        while self._active():
+            if time.monotonic() >= next_ping:
+                ws.ping()
+                stats.pings_sent += 1
+                next_ping += PING_EVERY
             try:
-                async with websockets.connect(
-                    WS_URL, open_timeout=20, close_timeout=10,
-                    ping_interval=20, ping_timeout=20, max_size=2**20
-                ) as ws:
-                    connected_at = time.monotonic()
-                    if self.connection_attempts > 1:
-                        self.reconnect_count += 1
-                        if self.disconnects:
-                            self.disconnects[-1]["reconnected_utc"] = utc_now()
-                            self.disconnects[-1]["downtime_seconds"] = round(
-                                connected_at - self.disconnects[-1]["disconnected_monotonic"], 3
-                            )
-                    backoff = self.reconnect_base
-                    # Documented plain-text channel identifier; no guessed
-                    # alternate subscription format is attempted.
-                    await ws.send(CHANNEL)
-                    while not self._stop and time.monotonic() < deadline:
-                        try:
-                            raw = await asyncio.wait_for(
-                                ws.recv(), timeout=min(15, max(0.1, deadline-time.monotonic()))
-                            )
-                        except asyncio.TimeoutError:
-                            continue
-                        self.messages_received += 1
-                        index = self.messages_received
-                        received = utc_now()
-                        parse_status, parsed = parse_message(raw)
-                        if parse_status == "VALID_JSON":
-                            self.valid_json_messages += 1
-                            message_type = classify_message(parsed, raw)
-                            matches = inspect_fields(parsed)
-                        else:
-                            self.invalid_json_messages += 1
-                            message_type = "UNKNOWN"
-                            matches = []
-                        self.message_counts[message_type] += 1
-                        signal = subscription_signal(message_type)
-                        if signal == "SUCCESS":
-                            self.subscription_status = "SUCCESS"
-                        elif signal == "FAILED":
-                            self.subscription_status = "FAILED"
-                        # Count messages containing fields independently from
-                        # the number of individual matching fields.
-                        if any(x["category"] == "mark" for x in matches):
-                            self.mark_message_ids.add(index)
-                        if any(x["category"] == "funding" for x in matches):
-                            self.funding_message_ids.add(index)
-                        self.matches.extend(matches)
-                        self._record({
-                            "run_id": self.run_id,
-                            "message_index": index,
-                            "received_utc": received,
-                            "channel": CHANNEL,
-                            "connection_id": connection_id,
-                            "message_type": message_type,
-                            "raw_message": raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw,
-                            "parsed_json": parsed,
-                            "parse_status": parse_status,
-                        })
-            except asyncio.CancelledError:
-                raise
+                opcode, data = ws.recv_data()
             except Exception as exc:
-                self.errors.append(f"{type(exc).__name__}: {exc}")
+                if is_timeout(exc):
+                    continue
+                raise
+            if opcode == OPCODE_CLOSE:
+                code = int.from_bytes(data[:2], "big") if len(data) >= 2 else None
+                reason = data[2:].decode("utf-8", "replace") if len(data) > 2 else ""
+                return f"server_close code={code} reason={reason!r}"
+            if opcode not in (OPCODE_TEXT, OPCODE_BINARY):
+                continue
+            text = data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data)
+            status, parsed = stats.add_message(text, time.monotonic() - self.started)
+            self._record({
+                "run_id": self.run_id, "role": stats.role, "channel": stats.channel,
+                "received_utc": utc_now(), "parse_status": status,
+                "raw_message": text, "parsed_json": parsed})
+        return ""
 
-            if time.monotonic() < deadline and not self._stop:
-                self.disconnect_count += 1
-                disconnected_mono = time.monotonic()
-                self.disconnects.append({
-                    "connection_id": connection_id,
-                    "disconnected_utc": utc_now(),
-                    "disconnected_monotonic": disconnected_mono,
-                    "reconnected_utc": None,
-                    "downtime_seconds": None,
-                })
-                await asyncio.sleep(min(backoff, max(0, deadline-time.monotonic())))
-                backoff = min(backoff * 2, self.reconnect_max)
+    def _run_channel(self, stats: ChannelStats) -> None:
+        backoff = self.reconnect_base
+        while self._active():
+            stats.connection_attempts += 1
+            ws = None
+            reason = ""
+            try:
+                ws = self.connect(WS_URL)
+                stats.successful_connections += 1
+                ws.send(stats.channel)  # plain text, as documented
+                received_before = stats.messages
+                reason = self._receive(ws, stats)
+                if stats.messages > received_before:
+                    backoff = self.reconnect_base
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                stats.errors.append(reason)
+            finally:
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+            if not reason or not self._active():
+                break
+            stats.disconnects.append({"utc": utc_now(), "reason": reason})
+            self.stop.wait(min(backoff, max(0.0, self.deadline - time.monotonic())))
+            backoff = min(backoff * 2, self.reconnect_max)
+
+    def run(self) -> dict[str, Any]:
+        threads = [threading.Thread(target=self._run_channel, args=(s,), daemon=True)
+                   for s in (self.target, self.control)]
+        for thread in threads:
+            thread.start()
+        try:
+            for thread in threads:
+                thread.join()
+        except KeyboardInterrupt:
+            self.stop.set()
+            for thread in threads:
+                thread.join(timeout=CONNECT_TIMEOUT)
         return self.report()
 
     def report(self) -> dict[str, Any]:
-        elapsed = round(time.monotonic() - self.started_monotonic, 3)
-        exact_mark = [m for m in self.matches if m["category"] == "mark" and m["match_type"] == "EXACT_MATCH"]
-        possible_mark = [m for m in self.matches if m["category"] == "mark" and m["match_type"] == "POSSIBLE_MATCH"]
-        exact_funding = [m for m in self.matches if m["category"] == "funding" and m["match_type"] == "EXACT_MATCH"]
-        possible_funding = [m for m in self.matches if m["category"] == "funding" and m["match_type"] == "POSSIBLE_MATCH"]
-        valid_mark = [m for m in self.matches if m["category"] == "mark" and m["valid_positive"]]
-        invalid_mark = [m for m in self.matches if m["category"] == "mark" and not m["valid_positive"]]
-        valid_funding = [m for m in self.matches if m["category"] == "funding" and m["valid_positive"]]
-        invalid_funding = [m for m in self.matches if m["category"] == "funding" and not m["valid_positive"]]
-        if self.connection_attempts == 0 or (self.connection_attempts == 1 and self.errors and self.messages_received == 0):
-            conclusion = "CONNECTION_FAILED"
-        elif self.messages_received == 0:
-            conclusion = "NO_MESSAGES_RECEIVED"
-        elif self.subscription_status != "SUCCESS":
-            conclusion = "SUBSCRIPTION_NOT_CONFIRMED"
-        elif not self.matches:
-            conclusion = "NO_RELEVANT_FIELDS_IN_RECEIVED_MESSAGES"
-        else:
-            conclusion = "INSUFFICIENT_EVIDENCE"
         result = {
             "run_id": self.run_id,
-            "channel": CHANNEL,
             "websocket_url": WS_URL,
             "mode": "READ_ONLY",
             "api_key_used": False,
             "trading_or_orders_enabled": False,
             "started_utc": self.started_utc,
             "finished_utc": utc_now(),
-            "elapsed_seconds": elapsed,
-            "connection_attempts": self.connection_attempts,
-            "reconnect_count": self.reconnect_count,
-            "disconnect_count": self.disconnect_count,
-            "disconnects": self.disconnects,
-            "subscription_status": self.subscription_status,
-            "messages_received": self.messages_received,
-            "valid_json_messages": self.valid_json_messages,
-            "invalid_json_messages": self.invalid_json_messages,
-            "heartbeat_messages": self.message_counts["HEARTBEAT"],
-            "market_data_messages": self.message_counts["MARKET_DATA"],
-            "unknown_messages": self.message_counts["UNKNOWN"],
-            "message_type_counts": self.message_counts,
-            "messages_with_mark_fields": len(self.mark_message_ids),
-            "messages_with_funding_fields": len(self.funding_message_ids),
-            "exact_mark_matches": exact_mark,
-            "possible_mark_matches": possible_mark,
-            "exact_funding_matches": exact_funding,
-            "possible_funding_matches": possible_funding,
-            "valid_numeric_mark_values": valid_mark,
-            "invalid_mark_values": invalid_mark,
-            "valid_numeric_funding_values": valid_funding,
-            "invalid_funding_values": invalid_funding,
-            "errors": self.errors,
-            "conclusion": conclusion,
-            "interpretation": "Field-name matches are diagnostic clues only; they do not establish official exchange meaning.",
+            "elapsed_seconds": round(time.monotonic() - self.started, 3),
+            "conclusion": conclude(self.target, self.control),
+            "target": self.target.as_dict(),
+            "control": self.control.as_dict(),
+            "interpretation": ("Silence does not prove the channel is unsupported. "
+                               "Field names do not prove official exchange meaning."),
         }
-        self.report_path.write_text(json.dumps(result, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        self.report_path.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         return result
 
 
-async def async_main(duration: int):
-    probe = Probe(duration)
-    report = await probe.run()
-    print(json.dumps({
-        "run_id": report["run_id"],
-        "subscription_status": report["subscription_status"],
-        "messages_received": report["messages_received"],
-        "conclusion": report["conclusion"],
-        "report": str(probe.report_path),
-        "raw": str(probe.raw_path),
-    }, ensure_ascii=False, indent=2))
-
-
-def main():
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only Tabdeal market-information probe")
     parser.add_argument("--duration", type=int, default=DEFAULT_DURATION_SECONDS)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.duration <= 0:
         parser.error("--duration must be positive")
-    asyncio.run(async_main(args.duration))
+    import websocket  # noqa: F401  fail loudly if the dependency is missing
+    probe = Probe(args.duration)
+    report = probe.run()
+    print(json.dumps({
+        "conclusion": report["conclusion"],
+        "target_messages": report["target"]["messages"],
+        "control_messages": report["control"]["messages"],
+        "target_samples": report["target"]["samples"][:3],
+        "target_errors": report["target"]["errors"][:3],
+        "report": str(probe.report_path),
+    }, ensure_ascii=False, indent=2))
+    # Non-zero only when the run itself could not test anything.
+    failed = report["conclusion"] in ("TARGET_CONNECTION_FAILED",
+                                      "BOTH_SILENT_OR_FAILED_INCONCLUSIVE")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
