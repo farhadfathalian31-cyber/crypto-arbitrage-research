@@ -1,0 +1,53 @@
+
+name: Tabdeal Market Information Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  market-information-probe:
+    name: Read-Only Market Information Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install websockets==14.2
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile market_information_probe.py
+          python -m py_compile test_market_information_probe.py
+
+      - name: Run offline tests
+        run: |
+          python -m unittest -v test_market_information_probe.py
+
+      - name: Run 5-minute READ-ONLY probe
+        run: |
+          python market_information_probe.py --duration 300
+
+      - name: Upload probe results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tabdeal-market-information-probe-${{ github.run_id }}
+          path: market_information_probe_output/
+          if-no-files-found: warn
+          retention-days: 14
