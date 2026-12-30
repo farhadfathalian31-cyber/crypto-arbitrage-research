@@ -20,7 +20,7 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 150
 
     steps:
       - name: Checkout repository
@@ -39,7 +39,7 @@ jobs:
       - name: Run overlap collector
         env:
           WS_SECONDS: ${{ inputs.duration }}
-          ROTATE_SECONDS: "300"
+          ROTATE_SECONDS: "3000"
           OUTPUT_DIR: "out"
         run: |
           python tabdeal_futures_trade_collector_overlap.py
