@@ -1,0 +1,97 @@
+name: Tabdeal Futures Continuous Collector
+
+# READ ONLY: public Broadcast WebSocket only. No API key, no orders.
+on:
+  schedule:
+    # UTC. Every 4 hours, 43 minutes before each 4h boundary. A run lasts
+    # 5h40m, so neighbouring runs overlap by 1h40m.
+    - cron: "17 3,7,11,15,19,23 * * *"
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "Seconds (20400 = 5h40m, 900 = 15 minute test)"
+        required: true
+        default: "20400"
+        type: string
+
+permissions:
+  contents: read
+
+# No concurrency group on purpose: a new run must never cancel or
+# queue behind the previous one, because they are meant to overlap.
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install websocket-client==1.8.0
+
+      - name: Run overlap collector and write summary
+        env:
+          WS_SECONDS: ${{ inputs.duration || '20400' }}
+          ROTATE_SECONDS: "3000"
+          OUTPUT_DIR: out
+          PYTHONUNBUFFERED: "1"
+        run: |
+          code=0
+          python tabdeal_futures_trade_collector_overlap.py || code=$?
+          python - "$code" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+
+          code = int(sys.argv[1])
+          path = Path("out/report.json")
+          if not path.exists():
+              sys.exit(f"No report.json (collector exit code {code})")
+          r = json.loads(path.read_text(encoding="utf-8"))
+          lines = [
+              f"## Status: {r['status']} (exit code {code})",
+              f"{r['started_utc']} -> {r['finished_utc']}, "
+              f"{r['actual_seconds']} of {r['planned_seconds']} seconds",
+              "",
+              "| symbol | trades | connected s | down s | disconnects | gaps | "
+              "gap s | duplicates | seq conflicts | rejected | errors |",
+              "|---|---|---|---|---|---|---|---|---|---|---|",
+          ]
+          for name, s in r["symbols"].items():
+              gaps = s["receive_gaps"]
+              cells = [name, s["trades_written"], s["connected_seconds"],
+                       s["downtime_seconds"], len(s["disconnects"]), len(gaps),
+                       round(sum(g["seconds"] for g in gaps), 1),
+                       s["duplicate_trades"], s["sequence_conflicts"],
+                       s["rejected_trades"], s["errors"]]
+              lines.append("| " + " | ".join(str(c) for c in cells) + " |")
+          lines += ["", f"Failures: {r['failures'] or 'none'}",
+                    f"Issues: {r['issues'] or 'none'}",
+                    "Gaps between separate runs are not visible here; "
+                    "the history archive reports coverage."]
+          text = "\n".join(lines) + "\n"
+          Path("out/run_summary.md").write_text(text, encoding="utf-8")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(text)
+          # Any non-zero collector exit code fails the run; the results are
+          # still uploaded by the next step (if: always()).
+          sys.exit(code)
+          PY
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tabdeal-futures-continuous-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
